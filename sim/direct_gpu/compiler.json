@@ -1,0 +1,26 @@
+{
+  "image": "sha256:0b1f2772fb2be24229172cdd24e86da4d19bc23889031912d7d94cd69b973d49",
+  "llc": [
+    "/root/nexus-m6-toolchain/llvm21/usr/lib/llvm-21/bin/llc",
+    "--expand-div-rem-bits=64",
+    "-mtriple=nvptx64-nvidia-cuda",
+    "-mcpu=sm_90",
+    "-O3",
+    "aligned.ll",
+    "-o",
+    "device.ptx"
+  ],
+  "opt": [
+    "/root/nexus-m6-toolchain/llvm21/usr/lib/llvm-21/bin/opt",
+    "-passes=always-inline,globaldce,default<O2>",
+    "-S",
+    "device.ll",
+    "-o",
+    "optimized.ll"
+  ],
+  "tools": {
+    "llc": "935bdae46915daba23b279efebc04400c085c56a8536dea633f1f5a96c9fd382",
+    "lower_device.cpp": "a8b9b58923ab212614a7aae955fe7828a182adac4994c444a022d3397fa33a5b",
+    "opt": "f3a0c71473eb573797c003382bbe096e6a6468f4da5caf406246f2dbb5e86531"
+  }
+}

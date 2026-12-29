@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "source": "design.py",
+  "entry": "multi_state_k8",
+  "files": [
+    "design.py",
+    "stimulus.py",
+    "model.py"
+  ],
+  "stimulus_source": "stimulus.py",
+  "stimulus_entry": "frames",
+  "target_cycles": 128
+}

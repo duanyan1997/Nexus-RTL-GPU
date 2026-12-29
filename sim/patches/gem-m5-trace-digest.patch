@@ -1,0 +1,208 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -18,6 +18,7 @@
+ rayon = "1.10.0"
+ serde = { version = "1.0.208", features = ["derive"] }
+ serde_bare = "0.5.0"
++sha2 = "=0.10.9"
+ sverilogparse = { version = "0.4.2", path = "eda-infra-rs/sverilogparse" }
+ tempdir = "0.3.7"
+ ulib = { version = "0.3.13", path = "eda-infra-rs/ulib" }
+--- a/src/bin/cuda_test.rs
++++ b/src/bin/cuda_test.rs
+@@ -537,40 +537,21 @@
+         }
+     }
+ 
+-    // open out
+-    let write_buf = File::create(&args.output_vcd).unwrap();
+-    let write_buf = BufWriter::new(write_buf);
+-    let mut writer = Writer::new(write_buf);
+-    if let Some((ratio, unit)) = header.timescale {
+-        writer.timescale(ratio, unit).unwrap();
+-    }
+-    let output_vcd_scope = args.output_vcd_scope.as_deref().unwrap_or("gem_top_module");
+-    let output_vcd_scope = output_vcd_scope.split('/').collect::<Vec<_>>();
+-    for &scope in &output_vcd_scope {
+-        writer.add_module(scope).unwrap();
+-    }
+-    let out2vcd = netlistdb.cell2pin.iter_set(0).filter_map(|i| {
+-        if netlistdb.pindirect[i] == Direction::I {
+-            let aigpin = aig.pin2aigpin_iv[i];
+-            if matches!(aig.drivers[aigpin >> 1], DriverType::InputPort(_)) {
+-                clilog::info!("skipped output for port {} as it is a pass-through of input port.", netlistdb.pinnames[i].dbg_fmt_pin());
+-                return None
+-            }
+-            if aigpin <= 1 {
+-                return Some((aigpin, u32::MAX, writer.add_wire(
+-                    1, &format!("{}", netlistdb.pinnames[i].dbg_fmt_pin())).unwrap()))
+-            }
+-            Some((aigpin, *script.output_map.get(&aigpin).unwrap(), writer.add_wire(
+-                1, &format!("{}", netlistdb.pinnames[i].dbg_fmt_pin())).unwrap()))
+-        }
+-        else { None }
++    let no_vcd = std::env::var_os("GEM_NO_VCD").is_some();
++    let trace_digest = std::env::var_os("GEM_TRACE_DIGEST").is_some();
++    let outputs = netlistdb.cell2pin.iter_set(0).filter_map(|i| {
++        if netlistdb.pindirect[i] != Direction::I {
++            return None;
++        }
++        let aigpin = aig.pin2aigpin_iv[i];
++        let name = format!("{}", netlistdb.pinnames[i].dbg_fmt_pin());
++        if matches!(aig.drivers[aigpin >> 1], DriverType::InputPort(_)) {
++            clilog::info!("skipped output for port {} as it is a pass-through of input port.", name);
++            return None;
++        }
++        let pos = if aigpin <= 1 { u32::MAX } else { script.output_map[&aigpin] };
++        Some((aigpin, pos, name))
+     }).collect::<Vec<_>>();
+-
+-    for _ in 0..output_vcd_scope.len() {
+-        writer.upscope().unwrap();
+-    }
+-    writer.enddefinitions().unwrap();
+-    writer.begin(SimulationCommand::Dumpvars).unwrap();
+ 
+     // do simulation
+     let mut state = vec![0; script.reg_io_state_size as usize];
+@@ -671,9 +652,11 @@
+     clilog::info!("total number of cycles: {}", offsets_timestamps.len());
+     let mut input_states_uvec: UVec<_> = input_states.clone().into();
+     let device = Device::CUDA(0);
++    let transfer_in = clilog::stimer!("transfer input");
+     input_states_uvec.as_mut_uptr(device);
+     let mut sram_storage = UVec::new_zeroed(script.sram_storage_size as usize, device);
+     device.synchronize();
++    clilog::finish!(transfer_in);
+     let timer_sim = clilog::stimer!("simulation");
+     ucci::simulate_v1_noninteractive_simple_scan(
+         args.num_blocks,
+@@ -688,8 +671,13 @@
+     device.synchronize();
+     clilog::finish!(timer_sim);
+ 
++    let transfer_out = clilog::stimer!("transfer output");
++    let output_states = &input_states_uvec[..];
++    clilog::finish!(transfer_out);
++
+     // sanity check.
+     if args.check_with_cpu {
++        let timer_check = clilog::stimer!("cpu check");
+         let mut sram_storage_sanity = vec![0; script.sram_storage_size as usize * AIGPDK_SRAM_SIZE];
+         let mut input_states_sanity = input_states.clone();
+         clilog::info!("running sanity test");
+@@ -714,36 +702,86 @@
+             }
+         }
+         clilog::info!("sanity test passed!");
+-    }
+-
+-    // output...
+-    clilog::info!("write out vcd");
+-    let mut last_val = vec![2; out2vcd.len()];
++        clilog::finish!(timer_check);
++    }
++
++    let value_at = |offset: usize, aigpin: usize, pos: u32| -> u8 {
++        if pos == u32::MAX {
++            assert!(aigpin <= 1);
++            aigpin as u8
++        } else {
++            ((output_states[offset + (pos >> 5) as usize] >> (pos & 31)) & 1) as u8
++        }
++    };
++
++    if trace_digest {
++        use sha2::{Digest, Sha256};
++        let timer_digest = clilog::stimer!("trace digest");
++        let pin_count = u32::try_from(outputs.len()).unwrap();
++        let mut digest = Sha256::new();
++        digest.update(b"GEMTRACE1\0");
++        digest.update(pin_count.to_le_bytes());
++        for (_, _, name) in &outputs {
++            digest.update(u32::try_from(name.len()).unwrap().to_le_bytes());
++            digest.update(name.as_bytes());
++        }
++        let mut packed = vec![0u8; outputs.len().div_ceil(8)];
++        let mut samples = 0;
++        for &(offset, timestamp) in &offsets_timestamps {
++            if timestamp == u64::MAX {
++                continue;
++            }
++            packed.fill(0);
++            for (index, &(aigpin, pos, _)) in outputs.iter().enumerate() {
++                packed[index / 8] |= value_at(offset, aigpin, pos) << (index % 8);
++            }
++            digest.update(timestamp.to_le_bytes());
++            digest.update(&packed);
++            samples += 1;
++        }
++        println!("GEMTRACE1 samples={} pins={} sha256={:x}", samples, pin_count, digest.finalize());
++        clilog::finish!(timer_digest);
++    }
++    if no_vcd {
++        return;
++    }
++
++    let timer_output = clilog::stimer!("waveform output");
++    let mut write_buf = BufWriter::new(File::create(&args.output_vcd).unwrap());
++    let mut writer = Writer::new(&mut write_buf);
++    if let Some((ratio, unit)) = header.timescale {
++        writer.timescale(ratio, unit).unwrap();
++    }
++    let output_vcd_scope = args.output_vcd_scope.as_deref().unwrap_or("gem_top_module");
++    let output_vcd_scope = output_vcd_scope.split('/').collect::<Vec<_>>();
++    for &scope in &output_vcd_scope {
++        writer.add_module(scope).unwrap();
++    }
++    let wire_ids = outputs.iter().map(|(_, _, name)| {
++        writer.add_wire(1, name).unwrap()
++    }).collect::<Vec<_>>();
++    for _ in &output_vcd_scope {
++        writer.upscope().unwrap();
++    }
++    writer.enddefinitions().unwrap();
++    writer.begin(SimulationCommand::Dumpvars).unwrap();
++
++    let mut last_val = vec![2; outputs.len()];
+     for &(offset, timestamp) in &offsets_timestamps {
+         if timestamp == u64::MAX {
+-            continue
++            continue;
+         }
+         writer.timestamp(timestamp).unwrap();
+-        for (i, &(output_aigpin, output_pos, vid)) in out2vcd.iter().enumerate() {
++        for (i, &(output_aigpin, output_pos, _)) in outputs.iter().enumerate() {
+             use vcd_ng::Value;
+-            let value_new = match output_pos {
+-                u32::MAX => {
+-                    assert!(output_aigpin <= 1);
+-                    output_aigpin as u32
+-                },
+-                output_pos @ _ => {
+-                    let value_new_output = input_states_uvec[offset + (output_pos >> 5) as usize] >> (output_pos & 31) & 1;
+-                    value_new_output
+-                },
+-            };
+-            if value_new == last_val[i] {
+-                continue
+-            }
+-            last_val[i] = value_new;
+-            writer.change_scalar(vid, match value_new {
+-                1 => Value::V1,
+-                _ => Value::V0
+-            }).unwrap();
+-        }
+-    }
+-}
++            let value = value_at(offset, output_aigpin, output_pos);
++            if value != last_val[i] {
++                last_val[i] = value;
++                writer.change_scalar(wire_ids[i], if value == 1 { Value::V1 } else { Value::V0 }).unwrap();
++            }
++        }
++    }
++    drop(writer);
++    std::io::Write::flush(&mut write_buf).unwrap();
++    clilog::finish!(timer_output);
++}

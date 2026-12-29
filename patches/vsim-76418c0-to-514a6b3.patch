@@ -1,0 +1,2212 @@
+diff --git a/.gitattributes b/.gitattributes
+new file mode 100644
+index 0000000..dfdb8b7
+--- /dev/null
++++ b/.gitattributes
+@@ -0,0 +1 @@
++*.sh text eol=lf
+diff --git a/vsim/README.md b/vsim/README.md
+index 1e2532e..9a0a0f2 100644
+--- a/vsim/README.md
++++ b/vsim/README.md
+@@ -148,16 +148,28 @@ typedef struct EvalContext {
+   /* output */ uint8_t  io_z; /* i8 */
+ } EvalContext;
+ 
+-EvalContext Adder(
+-  /* input  */ uint8_t  reset /*i1*/, 
+-  /* input  */ uint8_t  io_x /*i8*/, 
+-  /* input  */ uint8_t  io_y /*i8*/);
++void vsim_ciface_Adder(const void *, const void *, const void *, void *);
++
++static inline EvalContext Adder(
++  /* input  */ uint8_t  vsim_arg0 /* reset: i1 */,
++  /* input  */ uint8_t  vsim_arg1 /* io_x: i8 */,
++  /* input  */ uint8_t  vsim_arg2 /* io_y: i8 */) {
++  EvalContext vsim_result;
++  vsim_ciface_Adder(&vsim_arg0, &vsim_arg1, &vsim_arg2, &vsim_result.io_z);
++  return vsim_result;
++}
+ 
+ #ifdef __cplusplus
+ }
+ #endif
+ ```
+ 
++Callers include the generated header and call `Adder` as before. The inline
++function uses a pointer-based entry point in the generated LLVM module to pass
++each port independently of the C compiler's aggregate return convention. The
++original LLVM function is still available to LLVM callers.
++Ports wider than 128 bits use byte arrays in the target's native byte order.
++
+ ### 4. Generated Driver File
+ 
+ When using `-auto-generate-testbench`, VSim generates a C++ driver (`adder.cpp`):
+@@ -375,6 +387,69 @@ To debug your simulation with VDB:
+ 
+ See [VDB README](../vdb/README.md) for detailed debugging instructions.
+ 
++## Driver Regression Tests
++
++Run the paired CLI option and generated C/C++ interface regressions with a
++built `vsim-tool` and Clang:
++
++```bash
++bash vsim/test/driver-interface.sh cli ./build/bin/vsim-tool clang
++bash vsim/test/driver-interface.sh abi ./build/bin/vsim-tool clang
++```
++
++The packed interface and state regressions cover nested arrays and structs,
++including synchronous reset, enables, aliases, and muxes:
++
++```bash
++for top in AggregateState AggregatePorts ScopedPorts AggregateMux; do
++  bash vsim/test/aggregate-registers.sh "$top" ./build/bin/vsim-tool clang
++done
++```
++
++File-initialized FIRRTL memories read their image at compile time. Run
++`vsim-tool` from the directory used to resolve relative image paths. The
++initializer accepts known binary or hexadecimal words and fills unspecified
++words with zero. Words with X/Z digits or values too wide for the memory
++element are rejected. The memory tests cover images, delayed writes and
++two-lane write masks. The wide register test checks the initial value before
++the first edge.
++
++```bash
++for top in MemoryInit MemoryWrite MissingImage WidePreset DelayedMemory MaskedMemory; do
++  bash vsim/test/memory-init.sh "$top" ./build/bin/vsim-tool clang
++done
++```
++
++The additional combinational regressions check packed bitcasts, rejection of
++zero-width ports, and hardware unsigned division. VSim uses zero for the
++undefined unsigned division-by-zero result in its two-state execution.
++
++```bash
++bash vsim/test/packed-bitcast.sh ./build/bin/vsim-tool clang
++bash vsim/test/guarded-mux.sh ./build/bin/vsim-tool clang
++```
++
++## Nexus Input Compatibility
++
++Pass `--out-runtime runtime.json` to generate the interactive two-state ABI
++used by `nexus.sim(..., simulator="vsim")`. The JSON specifies the ordered
++input and output ports, their bit widths and little-endian storage sizes, and
++two C entry points. Each entry point takes pointers to all inputs followed by
++pointers to all outputs. `step` returns the outputs before the edge and commits
++the edge. `eval` reads the same instance without advancing it. Link the LLVM
++output as a shared object and load one instance per simulation session.
++
++For designs exported by Nexus `d7d225c`, run the optional Seq compatibility
++bridge with the Nexus Python environment. It converts verified literal
++scalar `seq.initial` values used by `seq.compreg` to the `powerOn` syntax
++understood by the pinned CIRCT parser. Its input must already be valid CIRCT
++hardware IR.
++
++```bash
++python vsim/tools/bridge_nexus_seq.py design.mlir design-for-vsim.mlir
++./build/bin/vsim-tool design-for-vsim.mlir -top Top -o design.ll
++```
++
+ ## Project Structure
+ 
+ ```
+@@ -402,4 +477,4 @@ vsim/
+ - Main Project: [../README.md](../README.md)
+ - VDB Debugger: [../vdb/README.md](../vdb/README.md)
+ - CIRCT Documentation: https://circt.llvm.org/
+-- MLIR Documentation: https://mlir.llvm.org/
+\ No newline at end of file
++- MLIR Documentation: https://mlir.llvm.org/
+diff --git a/vsim/include/vsim/PackedTypes.h b/vsim/include/vsim/PackedTypes.h
+new file mode 100644
+index 0000000..23c4a2c
+--- /dev/null
++++ b/vsim/include/vsim/PackedTypes.h
+@@ -0,0 +1,15 @@
++#pragma once
++
++#include "mlir/IR/Builders.h"
++
++namespace vsim {
++
++// The first struct field and the highest array index occupy the most
++// significant bits in CIRCT's packed representation.
++mlir::Type getPackedType(mlir::Type type);
++mlir::Value packValue(mlir::OpBuilder &builder, mlir::Location loc,
++                      mlir::Value value);
++mlir::Value unpackValue(mlir::OpBuilder &builder, mlir::Location loc,
++                        mlir::Value bits, mlir::Type type);
++
++} // namespace vsim
+diff --git a/vsim/include/vsim/Passes.td b/vsim/include/vsim/Passes.td
+index 4ddf3e5..e8805d5 100644
+--- a/vsim/include/vsim/Passes.td
++++ b/vsim/include/vsim/Passes.td
+@@ -111,6 +111,7 @@ def EmitDriver : Pass<"vsim-emit-driver", "mlir::ModuleOp"> {
+     Option<"topModuleName", "top", "std::string", "", "The top module name">,
+     Option<"headerFile", "header", "std::string", "", "output header file">,
+     Option<"driverFile", "driver", "std::string", "", "output driver file">,
++    Option<"runtimeFile", "runtime", "std::string", "", "output interactive runtime manifest">,
+     Option<"autogen", "autogen-testbench", "bool", "false", "Automatically generate testbench code for the top module">
+   ];
+ }
+@@ -122,4 +123,4 @@ def ConvertToArcs : Pass<"vsim-convert-to-arcs", "mlir::ModuleOp"> {
+ }
+ 
+ 
+-#endif // VSIM_PASSES_TD
+\ No newline at end of file
++#endif // VSIM_PASSES_TD
+diff --git a/vsim/include/vsim/VSimOps.td b/vsim/include/vsim/VSimOps.td
+index 428779c..ed73b22 100644
+--- a/vsim/include/vsim/VSimOps.td
++++ b/vsim/include/vsim/VSimOps.td
+@@ -55,9 +55,9 @@ def LowWriteStateOp : VSimOp<"write_state"> {
+ def DefMemOp : VSimOp<"def_mem"> {
+   let summary = "def low level memory";
+   let description = summary;
+-  let arguments = (ins StrAttr:$mem_name);
++  let arguments = (ins StrAttr:$mem_name, OptionalAttr<AnyIntElementsAttr>:$init_values);
+   let results = (outs VMemType:$handle);
+-  let assemblyFormat = "$mem_name attr-dict `:` type($handle)";
++  let assemblyFormat = "$mem_name (`=` $init_values^)? attr-dict `:` type($handle)";
+ }
+ 
+ def LowReadMemOp : VSimOp<"read_mem"> {
+@@ -128,7 +128,7 @@ def FieldInitOp : VSimOp<"field_init"> {
+   let arguments = (ins 
+     FlatSymbolRefAttr:$struct_name,
+     UI64Attr:$field_index,
+-    UI64Attr:$value
++    AnyAttrOf<[APIntAttr, AnyIntElementsAttr]>:$value
+   );
+   
+   let assemblyFormat = [{
+@@ -194,4 +194,4 @@ def DbgGlobalOp : VSimOp<"debug.global"> {
+   let assemblyFormat = "$struct_name `with` $field_names attr-dict";
+ }
+ 
+-#endif // VSIM_OPS
+\ No newline at end of file
++#endif // VSIM_OPS
+diff --git a/vsim/lib/Transforms/CMakeLists.txt b/vsim/lib/Transforms/CMakeLists.txt
+index 5bb4557..e4ccf91 100644
+--- a/vsim/lib/Transforms/CMakeLists.txt
++++ b/vsim/lib/Transforms/CMakeLists.txt
+@@ -5,6 +5,7 @@ add_circt_dialect_library(
+ 
+   # add source files here
+   LoadSeq.cpp
++  PackedTypes.cpp
+   IsolatedTopModule.cpp
+   DeadCodeElimination.cpp
+   ModuleFlatten.cpp
+@@ -48,4 +49,4 @@ add_circt_dialect_library(
+   MLIRControlFlowToLLVM
+ 
+   gecko
+-)
+\ No newline at end of file
++)
+diff --git a/vsim/lib/Transforms/ConstructLayout.cpp b/vsim/lib/Transforms/ConstructLayout.cpp
+index 4f657a9..011ff96 100644
+--- a/vsim/lib/Transforms/ConstructLayout.cpp
++++ b/vsim/lib/Transforms/ConstructLayout.cpp
+@@ -235,14 +235,14 @@ struct ConstructMemoryLayoutPass
+     // build initial value opereration
+     for (auto [idx, defOp] : llvm::enumerate(defOps)) {
+       rewriter.setInsertionPointAfter(defStructOp);
+-      if (auto stateOp = llvm::dyn_cast<vsim::DefStateOp>(defOp)) {
+-        auto initValue = stateOp.getInitValue();
+-        if (initValue.has_value()) {
+-          rewriter.create<vsim::FieldInitOp>(stateOp.getLoc(), MEMORY_SYMBOL,
+-                                             (uint64_t)idx,
+-                                             initValue.value().getZExtValue());
+-        }
+-      }
++      Attribute init;
++      if (auto stateOp = dyn_cast<vsim::DefStateOp>(defOp))
++        init = stateOp.getInitValueAttr();
++      else if (auto memOp = dyn_cast<vsim::DefMemOp>(defOp))
++        init = memOp.getInitValuesAttr();
++      if (init)
++        rewriter.create<vsim::FieldInitOp>(defOp->getLoc(), MEMORY_SYMBOL,
++                                          static_cast<uint64_t>(idx), init);
+     }
+ 
+     // Get names of all values for the vsim.names attribute.
+diff --git a/vsim/lib/Transforms/EmitDriver.cpp b/vsim/lib/Transforms/EmitDriver.cpp
+index 7add1be..1acfa13 100644
+--- a/vsim/lib/Transforms/EmitDriver.cpp
++++ b/vsim/lib/Transforms/EmitDriver.cpp
+@@ -1,13 +1,19 @@
+ 
++#include "circt/Dialect/HW/HWOps.h"
+ #include "circt/Dialect/HW/HWTypes.h"
+ #include "mlir/Dialect/Func/IR/FuncOps.h"
++#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+ #include "mlir/IR/Builders.h"
+ #include "mlir/IR/BuiltinOps.h"
+ #include "mlir/IR/BuiltinTypes.h"
++#include "mlir/IR/SymbolTable.h"
+ #include "mlir/IR/Value.h"
+ #include "mlir/Pass/Pass.h"
++#include "vsim/VSimOps.h"
+ #include "llvm/ADT/Sequence.h"
+ #include "llvm/ADT/SmallVector.h"
++#include "llvm/Support/ErrorHandling.h"
++#include "llvm/Support/JSON.h"
+ #include <cassert>
+ #include <memory>
+ 
+@@ -39,8 +45,7 @@ static StringRef getFitType(int64_t width) {
+     return "uint64_t";
+   else if (width <= 128)
+     return "__uint128_t";
+-  else
+-    assert(false && "width too large");
++  llvm_unreachable("width too large");
+ }
+ 
+ static StringRef getDirectionStr(Direction dir) {
+@@ -53,25 +58,149 @@ static StringRef getDirectionStr(Direction dir) {
+   return "/* unknown */";
+ }
+ 
+-static std::string printValDecl(const PortInfo &port) {
++static std::string printValDecl(const PortInfo &port, StringRef name) {
+   std::string buffer;
+   llvm::raw_string_ostream ss(buffer);
+   auto width = hw::getBitWidth(port.type);
+   ss << "  " << getDirectionStr(port.dir);
+   if (width <= 128) {
+-    ss << " " << getFitType(width) << " " << port.name;
++    ss << " " << getFitType(width) << " " << name;
+   } else {
+     auto bytes = (width + 7) / 8;
+-    ss << " uint8_t " << port.name << "[" << bytes << "]";
++    ss << " uint8_t " << name << "[" << bytes << "]";
+   }
+   // return ss.str();
+   ss.flush();
+   return buffer;
+ }
+ 
+-static void emitDriver(std::string &headerFile, std::string &driverFile,
+-                       func::FuncOp top, SmallVector<PortInfo> &portInfos,
+-                       bool autogen) {
++static unsigned getStorageWidth(unsigned width) {
++  for (unsigned scalarWidth : {8, 16, 32, 64, 128}) {
++    if (width <= scalarWidth)
++      return scalarWidth;
++  }
++  return ((width + 7) / 8) * 8;
++}
++
++// The LLVM function uses MLIR's internal conventions for arbitrary integers
++// and multiple results. Cross the C ABI using pointers to individual ports
++// and keep the original function available to callers that use LLVM IR.
++static std::string createCInterface(func::FuncOp top,
++                                    ArrayRef<PortInfo> inputPorts,
++                                    ArrayRef<PortInfo> outputPorts) {
++  OpBuilder builder(top);
++  auto loc = top.getLoc();
++  auto module = top->getParentOfType<ModuleOp>();
++  std::string name = ("vsim_ciface_" + top.getSymName()).str();
++  while (SymbolTable::lookupSymbolIn(module, name))
++    name += "_";
++
++  auto ptrType = LLVM::LLVMPointerType::get(top.getContext());
++  SmallVector<Type> params(inputPorts.size() + outputPorts.size(), ptrType);
++  auto wrapper = builder.create<func::FuncOp>(
++      loc, name, builder.getFunctionType(params, {}));
++  auto *body = wrapper.addEntryBlock();
++  builder.setInsertionPointToStart(body);
++
++  SmallVector<Value> inputs;
++  for (auto [port, address] : llvm::zip(inputPorts, body->getArguments())) {
++    auto width = hw::getBitWidth(port.type);
++    auto bitType = builder.getIntegerType(width);
++    auto storageType = builder.getIntegerType(getStorageWidth(width));
++    Value bits = builder.create<LLVM::LoadOp>(loc, storageType, address,
++                                             /*alignment=*/1);
++    if (storageType != bitType)
++      bits = builder.create<LLVM::TruncOp>(loc, bitType, bits);
++    if (bitType != port.type)
++      bits = builder.create<hw::BitcastOp>(loc, port.type, bits);
++    inputs.push_back(bits);
++  }
++  auto call = builder.create<func::CallOp>(loc, top, inputs);
++  for (auto [port, value, address] :
++       llvm::zip(outputPorts, call.getResults(),
++                 body->getArguments().drop_front(inputPorts.size()))) {
++    auto width = hw::getBitWidth(port.type);
++    auto bitType = builder.getIntegerType(width);
++    auto storageType = builder.getIntegerType(getStorageWidth(width));
++    Value bits = value;
++    if (bitType != port.type)
++      bits = builder.create<hw::BitcastOp>(loc, bitType, bits);
++    if (storageType != bitType)
++      bits = builder.create<LLVM::ZExtOp>(loc, storageType, bits);
++    builder.create<LLVM::StoreOp>(loc, bits, address, /*alignment=*/1);
++  }
++  builder.create<func::ReturnOp>(loc);
++  return name;
++}
++
++static LogicalResult emitRuntime(StringRef filename, func::FuncOp top,
++                                 ArrayRef<PortInfo> ports) {
++  if (top.walk([](Operation *op) {
++           if (isa<func::CallOp, LLVM::CallOp, LLVM::StoreOp>(op))
++             return WalkResult::interrupt();
++           return WalkResult::advance();
++         }).wasInterrupted())
++    return top.emitError("cannot emit a read-only evaluator for opaque effects");
++
++  auto module = top->getParentOfType<ModuleOp>();
++  auto name = (top.getSymName() + "_vsim_eval").str();
++  while (SymbolTable::lookupSymbolIn(module, name))
++    name += "_";
++  OpBuilder builder(top);
++  auto eval = top.clone();
++  eval.setSymName(name);
++  builder.insert(eval);
++  // Layout construction has already resolved every state and memory reference
++  // to its slot in the shared layout. Keep reads, but drop edge commits.
++  eval.walk([](Operation *op) {
++    if (isa<vsim::LowWriteStateOp, vsim::LowWriteMemOp>(op))
++      op->erase();
++  });
++
++  SmallVector<PortInfo> inputs, outputs;
++  llvm::json::Array inputPorts, outputPorts;
++  for (const auto &port : ports) {
++    auto width = hw::getBitWidth(port.type);
++    if (width <= 0 || port.dir == Direction::InOut)
++      return top.emitError() << "unsupported interactive port '" << port.name
++                             << "' of type " << port.type;
++    llvm::json::Object info{{"name", port.name}, {"width", width},
++                            {"bytes", getStorageWidth(width) / 8}};
++    if (port.dir == Direction::Input) {
++      inputs.push_back(port);
++      inputPorts.push_back(std::move(info));
++    } else {
++      outputs.push_back(port);
++      outputPorts.push_back(std::move(info));
++    }
++  }
++  auto step = createCInterface(top, inputs, outputs);
++  auto sample = createCInterface(eval, inputs, outputs);
++  for (unsigned i = 0; i < eval.getNumArguments(); ++i)
++    eval.removeArgAttr(i, "vsim.input_name");
++  eval->removeAttr("vsim.output_name");
++
++  std::error_code ec;
++  llvm::raw_fd_ostream manifest(filename, ec);
++  if (ec)
++    return top.emitError() << "cannot open " << filename << ": " << ec.message();
++  manifest << llvm::json::Value(llvm::json::Object{
++                  {"version", 1}, {"step", step}, {"eval", sample},
++                  {"inputs", std::move(inputPorts)},
++                  {"outputs", std::move(outputPorts)}})
++           << '\n';
++  manifest.close();
++  if (manifest.has_error()) {
++    auto error = manifest.error();
++    manifest.clear_error();
++    return top.emitError() << "cannot write " << filename << ": " << error.message();
++  }
++  return success();
++}
++
++static LogicalResult emitDriver(StringRef headerFile, StringRef driverFile,
++                                func::FuncOp top,
++                                SmallVector<PortInfo> &portInfos, bool autogen) {
+   // collect input ports
+   SmallVector<PortInfo> inputPorts;
+   llvm::copy_if(portInfos, std::back_inserter(inputPorts),
+@@ -80,10 +209,18 @@ static void emitDriver(std::string &headerFile, std::string &driverFile,
+   SmallVector<PortInfo> outputPorts;
+   llvm::copy_if(portInfos, std::back_inserter(outputPorts),
+                 [](PortInfo &port) { return port.dir != Direction::Input; });
++  for (const PortInfo &port : portInfos) {
++    if (hw::getBitWidth(port.type) <= 0)
++      return top.emitError() << "cannot generate a C interface for port '"
++                             << port.name << "' of type " << port.type;
++  }
++  std::string interfaceName = createCInterface(top, inputPorts, outputPorts);
+   if (!headerFile.empty()) {
+     std::error_code ec;
+     llvm::raw_fd_ostream header(headerFile, ec);
+-    assert(!ec);
++    if (ec)
++      return top.emitError() << "cannot open " << headerFile << ": "
++                             << ec.message();
+     header << "/* Auto-generated header file through VSim */\n\n";
+     header << "#pragma once\n\n";
+     header << "#ifdef __cplusplus\n";
+@@ -96,21 +233,48 @@ static void emitDriver(std::string &headerFile, std::string &driverFile,
+ 
+     header << "typedef struct EvalContext {\n";
+     for (auto const &port : outputPorts) {
+-      header << printValDecl(port) << "; "
++      header << printValDecl(port, port.name) << "; "
+              << "/* " << port.type << " */\n";
+     }
+ 
+     header << "} EvalContext;\n";
+ 
+     header << "\n\n";
+-    header << "EvalContext " << top.getSymName() << "(\n";
++    header << "void " << interfaceName << "(";
++    llvm::interleaveComma(portInfos, header, [&](const PortInfo &port) {
++      header << (port.dir == Direction::Input ? "const void *" : "void *");
++    });
++    if (portInfos.empty())
++      header << "void";
++    header << ");\n\n";
++
++    header << "static inline EvalContext " << top.getSymName() << "(\n";
+     for (auto [idx, port] : llvm::enumerate(inputPorts)) {
+-      header << printValDecl(port) << " /*" << port.type << "*/";
++      auto name = ("vsim_arg" + llvm::Twine(idx)).str();
++      header << printValDecl(port, name) << " /* " << port.name << ": "
++             << port.type << " */";
+       if (idx != (inputPorts.size() - 1)) {
+         header << ", \n  ";
+       }
+     }
+-    header << ");\n\n";
++    if (inputPorts.empty())
++      header << "  void";
++    header << ") {\n";
++    header << "  EvalContext vsim_result;\n";
++    header << "  " << interfaceName << "(";
++    llvm::interleaveComma(llvm::enumerate(portInfos), header, [&](auto entry) {
++      const auto &port = entry.value();
++      if (port.dir == Direction::Input) {
++        if (hw::getBitWidth(port.type) <= 128)
++          header << "&";
++        header << "vsim_arg" << entry.index();
++      } else {
++        header << "&vsim_result." << port.name;
++      }
++    });
++    header << ");\n";
++    header << "  return vsim_result;\n";
++    header << "}\n\n";
+     header << "#ifdef __cplusplus\n";
+     header << "}\n";
+     header << "#endif\n";
+@@ -118,7 +282,9 @@ static void emitDriver(std::string &headerFile, std::string &driverFile,
+   if (!driverFile.empty()) {
+     std::error_code ec;
+     llvm::raw_fd_ostream driver(driverFile, ec);
+-    assert(!ec);
++    if (ec)
++      return top.emitError() << "cannot open " << driverFile << ": "
++                             << ec.message();
+     driver << "/* Auto-generated driver file through VSim */\n\n";
+     driver << "#include\"" << headerFile << "\"\n";
+     driver << "#include<cstdlib>\n";
+@@ -197,11 +363,16 @@ static void emitDriver(std::string &headerFile, std::string &driverFile,
+     driver << "  return 0;\n";
+     driver << "}\n";
+   }
++  return success();
+ }
+ 
+ struct EmitDriverPass : public vsim::impl::EmitDriverBase<EmitDriverPass> {
+   using EmitDriverBase<EmitDriverPass>::EmitDriverBase;
+ 
++  void getDependentDialects(DialectRegistry &registry) const override {
++    registry.insert<hw::HWDialect, LLVM::LLVMDialect>();
++  }
++
+   void RemoveFuncAttr(func::FuncOp func) {
+     for (auto idx : llvm::seq<unsigned>(0, func.getNumArguments())) {
+       func.removeArgAttr(idx, "vsim.input_name");
+@@ -210,6 +381,14 @@ struct EmitDriverPass : public vsim::impl::EmitDriverBase<EmitDriverPass> {
+   }
+ 
+   void runOnOperation() override {
++    if (!headerFile.empty() && driverFile.empty()) {
++      llvm::errs() << "Error: header file specified without driver file.\n";
++      return signalPassFailure();
++    }
++    if (!driverFile.empty() && headerFile.empty()) {
++      llvm::errs() << "Error: driver file specified without header file.\n";
++      return signalPassFailure();
++    }
+     auto mod = getOperation();
+     func::FuncOp topFunc;
+     if (not topModuleName.empty()) {
+@@ -217,7 +396,7 @@ struct EmitDriverPass : public vsim::impl::EmitDriverBase<EmitDriverPass> {
+       if (not topFunc) {
+         llvm::errs() << "Error: top module " << topModuleName
+                      << " not found.\n";
+-        signalPassFailure();
++        return signalPassFailure();
+       }
+       assert(topFunc.getSymName() == topModuleName &&
+              "top module name mismatch");
+@@ -227,17 +406,9 @@ struct EmitDriverPass : public vsim::impl::EmitDriverBase<EmitDriverPass> {
+       topFunc = funcOps.front();
+     }
+ 
+-    if (headerFile.empty() && driverFile.empty()) {
++    if (headerFile.empty() && driverFile.empty() && runtimeFile.empty()) {
+       return RemoveFuncAttr(topFunc);
+     }
+-    if (!headerFile.empty() and driverFile.empty()) {
+-      llvm::errs() << "Error: header file specified without driver file.\n";
+-      signalPassFailure();
+-    }
+-    if (!driverFile.empty() and headerFile.empty()) {
+-      llvm::errs() << "Error: driver file specified without header file.\n";
+-      signalPassFailure();
+-    }
+     SmallVector<PortInfo> portInfos;
+     auto funcType = topFunc.getFunctionType();
+     for (auto [idx, inputType] : llvm::enumerate(funcType.getInputs())) {
+@@ -251,12 +422,17 @@ struct EmitDriverPass : public vsim::impl::EmitDriverBase<EmitDriverPass> {
+       portInfos.emplace_back(outputNames[idx].cast<StringAttr>().getValue(),
+                              Direction::Output, outputType);
+     }
+-    emitDriver(headerFile, driverFile, topFunc, portInfos, autogen);
+-    return RemoveFuncAttr(topFunc);
++    if (!runtimeFile.empty() && failed(emitRuntime(runtimeFile, topFunc, portInfos)))
++      return signalPassFailure();
++    if (!headerFile.empty() &&
++        failed(emitDriver(headerFile.getValue(), driverFile.getValue(), topFunc,
++                          portInfos, autogen)))
++      return signalPassFailure();
++    RemoveFuncAttr(topFunc);
+   }
+ };
+ 
+ std::unique_ptr<mlir::Pass>
+ vsim::createEmitDriverPass(EmitDriverOptions options) {
+   return std::make_unique<EmitDriverPass>(options);
+-}
+\ No newline at end of file
++}
+diff --git a/vsim/lib/Transforms/LoadFIRRTL.cpp b/vsim/lib/Transforms/LoadFIRRTL.cpp
+index cc1bb9a..b912ff0 100644
+--- a/vsim/lib/Transforms/LoadFIRRTL.cpp
++++ b/vsim/lib/Transforms/LoadFIRRTL.cpp
+@@ -113,8 +113,10 @@ struct AddPipeToMemPattern : public OpRewritePattern<seq::FirMemOp> {
+             }
+           })
+           .template Case<seq::FirMemWriteOp>([&](seq::FirMemWriteOp op) {
+-            if (writeLatency > 0) {
+-              matchAndRewriteMemWrite(rewriter, op, writeLatency, uselessOps);
++            // A low-level write commits at the edge of the current step.
++            if (writeLatency > 1) {
++              matchAndRewriteMemWrite(rewriter, op, writeLatency - 1,
++                                      uselessOps);
+             }
+           })
+           .Default([&](auto op) { assert(false && "Unsupported operation"); });
+@@ -132,29 +134,18 @@ struct AddPipeToMemPattern : public OpRewritePattern<seq::FirMemOp> {
+ 
+   mlir::Value createFifo(PatternRewriter &rewriter, mlir::Value clk,
+                          mlir::Value in, uint32_t latency,
+-                         mlir::StringRef name) const {
+-    if (auto def = in.getDefiningOp()) {
+-      if (llvm::isa<hw::ConstantOp>(def)) {
+-        // no need to fifo constants
+-        return in;
+-      }
+-    }
+-    llvm::SmallVector<seq::FirRegOp> regs;
++                         mlir::StringRef name,
++                         mlir::IntegerAttr preset = {}) const {
++    if (!preset && in.getDefiningOp<hw::ConstantOp>())
++      return in;
++    Value next = in;
+     for (size_t i = 0; i < latency; ++i) {
+-      seq::FirRegOp reg;
+-      if (regs.size() == 0) {
+-        reg = rewriter.create<seq::FirRegOp>(
+-            in.getLoc(), in, clk, rewriter.getStringAttr(ns.newName(name)));
+-
+-      } else {
+-        auto pre = regs.back();
+-        reg = rewriter.create<seq::FirRegOp>(
+-            in.getLoc(), pre.getResult(), clk,
+-            rewriter.getStringAttr(ns.newName(name)));
+-      }
+-      regs.push_back(reg);
++      auto reg = rewriter.create<seq::FirRegOp>(
++          in.getLoc(), next, clk, rewriter.getStringAttr(ns.newName(name)));
++      reg.setPresetAttr(preset);
++      next = reg.getResult();
+     }
+-    return regs.back().getResult();
++    return next;
+   }
+ 
+   void matchAndRewriteMemWrite(
+@@ -164,7 +155,12 @@ struct AddPipeToMemPattern : public OpRewritePattern<seq::FirMemOp> {
+                 data = op.getData(), mask = op.getMask();
+     rewriter.setInsertionPoint(op);
+     auto addr_queue = createFifo(rewriter, clk, addr, latency, "addr");
+-    auto en_queue = en ? createFifo(rewriter, clk, en, latency, "en") : en;
++    if (!en)
++      en = rewriter.create<hw::ConstantOp>(op.getLoc(), rewriter.getI1Type(), 1);
++    // A delayed port starts with no pending requests, even if it is always
++    // enabled once the pipeline fills.
++    auto en_queue = createFifo(rewriter, clk, en, latency, "en",
++                               rewriter.getIntegerAttr(rewriter.getI1Type(), 0));
+     auto data_queue = createFifo(rewriter, clk, data, latency, "data");
+     auto mask_queue =
+         mask ? createFifo(rewriter, clk, mask, latency, "mask") : mask;
+@@ -214,4 +210,4 @@ struct LoadFIRRTLPass : public vsim::impl::LoadFIRRTLBase<LoadFIRRTLPass> {
+ 
+ std::unique_ptr<mlir::Pass> vsim::createLoadFIRRTLPass() {
+   return std::make_unique<LoadFIRRTLPass>();
+-}
+\ No newline at end of file
++}
+diff --git a/vsim/lib/Transforms/LoadSeq.cpp b/vsim/lib/Transforms/LoadSeq.cpp
+index 9691fea..2e15efc 100644
+--- a/vsim/lib/Transforms/LoadSeq.cpp
++++ b/vsim/lib/Transforms/LoadSeq.cpp
+@@ -1,20 +1,11 @@
+ #include "circt/Dialect/Comb/CombOps.h"
+ #include "circt/Dialect/HW/HWOps.h"
+-#include "circt/Dialect/HW/HWTypes.h"
+ #include "circt/Dialect/Seq/SeqOps.h"
+-#include "mlir/IR/BuiltinAttributes.h"
+-#include "mlir/IR/MLIRContext.h"
+ #include "mlir/IR/PatternMatch.h"
+-#include "mlir/IR/Value.h"
+ #include "mlir/Pass/Pass.h"
+-#include "mlir/Support/LogicalResult.h"
+-#include "mlir/Transforms/DialectConversion.h"
+ #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
++#include "vsim/PackedTypes.h"
+ #include "vsim/RegInfo.h"
+-#include "llvm/ADT/SmallVector.h"
+-#include "llvm/Support/MathExtras.h"
+-#include <cassert>
+-#include <memory>
+ 
+ #define GEN_PASS_DEF_LOADSEQ
+ #include "PassDetails.h"
+@@ -23,6 +14,32 @@
+ using namespace mlir;
+ using namespace circt;
+ 
++static void replaceRegister(PatternRewriter &rewriter, Operation *reg,
++                            const vsim::RegInfo &info, StringAttr name,
++                            hw::InnerSymAttr symbol, bool isAsync = false) {
++  rewriter.setInsertionPoint(reg);
++  auto loc = reg->getLoc();
++  auto data = vsim::packValue(rewriter, loc, info.data);
++  if (info.en) {
++    auto previous = vsim::packValue(rewriter, loc, info.out);
++    data = rewriter.create<comb::MuxOp>(loc, info.en, data, previous);
++  }
++  seq::FirRegOp packed;
++  if (info.reset) {
++    auto resetValue = vsim::packValue(rewriter, loc, info.resetValue);
++    packed = rewriter.create<seq::FirRegOp>(loc, data, info.clock, name,
++                                           info.reset, resetValue, symbol,
++                                           isAsync);
++  } else {
++    packed =
++        rewriter.create<seq::FirRegOp>(loc, data, info.clock, name, symbol);
++  }
++  packed.setPresetAttr(info.preResetValue);
++  if (info.svNameHint)
++    setSVNameHint(packed, *info.svNameHint);
++  rewriter.replaceOp(reg, vsim::unpackValue(rewriter, loc, packed, info.type));
++}
++
+ template <typename RegOpType>
+ struct LowCompregToFirregPattern : public OpRewritePattern<RegOpType> {
+   using OpRewritePattern<RegOpType>::OpRewritePattern;
+@@ -30,106 +47,103 @@ struct LowCompregToFirregPattern : public OpRewritePattern<RegOpType> {
+   LogicalResult matchAndRewrite(RegOpType regOp,
+                                 PatternRewriter &rewriter) const override {
+     vsim::RegInfo regInfo(regOp);
+-    rewriter.setInsertionPoint(regOp);
+-    mlir::Value dataToWrite;
+-    if (regInfo.en) {
+-      auto mux = rewriter.create<comb::MuxOp>(regOp.getLoc(), regInfo.en,
+-                                              regInfo.data, regInfo.out);
+-      dataToWrite = mux.getResult();
+-    } else {
+-      dataToWrite = regInfo.data;
+-    }
+-    seq::FirRegOp newRegOp = rewriter.create<seq::FirRegOp>(
+-        regOp.getLoc(), dataToWrite, regInfo.clock,
+-        rewriter.getStringAttr(regInfo.name.value_or("unknown_reg")),
+-        regInfo.reset, regInfo.resetValue, regOp.getInnerSymAttr());
+-    newRegOp.setPresetAttr(regInfo.preResetValue);
+-    if (regInfo.svNameHint)
+-      setSVNameHint(newRegOp, regInfo.svNameHint.value());
+-    rewriter.replaceOp(regOp, newRegOp.getResult());
++    replaceRegister(rewriter, regOp, regInfo,
++                    rewriter.getStringAttr(regInfo.name.value_or("unknown_reg")),
++                    regOp.getInnerSymAttr());
+     return success();
+   }
+ };
+ 
+-struct SplitArrayRegPattern : public OpRewritePattern<seq::FirRegOp> {
++struct PackRegisterPattern : public OpRewritePattern<seq::FirRegOp> {
+   using OpRewritePattern<seq::FirRegOp>::OpRewritePattern;
+ 
+-  LogicalResult matchAndRewrite(seq::FirRegOp arrayRegOp,
++  LogicalResult matchAndRewrite(seq::FirRegOp regOp,
+                                 PatternRewriter &rewriter) const override {
+-    vsim::RegInfo regInfo(arrayRegOp);
+-    auto arrayType = arrayRegOp.getType().dyn_cast<hw::ArrayType>();
+-    if (!arrayType)
++    if (regOp.getType() == vsim::getPackedType(regOp.getType()))
+       return failure();
+-    rewriter.setInsertionPoint(arrayRegOp);
+-    llvm::SmallVector<seq::FirRegOp> elementRegs;
+-    for (size_t i = 0; i < arrayType.getNumElements(); ++i) {
+-
+-      auto element = rewriter.create<hw::ArrayGetOp>(
+-          arrayRegOp.getLoc(), arrayType.getElementType(),
+-          arrayRegOp.getResult(),
+-          rewriter.create<hw::ConstantOp>(
+-              arrayRegOp.getLoc(),
+-              rewriter.getIntegerType(
+-                  llvm::Log2_64_Ceil(arrayType.getNumElements())),
+-              i));
+-
+-      auto nameAttr =
+-          rewriter.getStringAttr(regInfo.name.value_or("unknown_array_reg") +
+-                                 "[" + std::to_string(i) + "]");
+-
+-      if (!regInfo.reset) {
+-        seq::FirRegOp elementRegOp = rewriter.create<seq::FirRegOp>(
+-            arrayRegOp.getLoc(), element, regInfo.clock, nameAttr,
+-            arrayRegOp.getInnerSymAttr());
+-        elementRegs.push_back(elementRegOp);
+-        continue;
+-      }
+-      auto resetValueElement = rewriter.create<hw::ArrayGetOp>(
+-          arrayRegOp.getLoc(), arrayType.getElementType(), regInfo.resetValue,
+-          rewriter.create<hw::ConstantOp>(
+-              arrayRegOp.getLoc(),
+-              rewriter.getIntegerType(
+-                  llvm::Log2_64_Ceil(arrayType.getNumElements())),
+-              i));
+-      seq::FirRegOp elementRegOp = rewriter.create<seq::FirRegOp>(
+-          arrayRegOp.getLoc(), element, regInfo.clock, nameAttr, regInfo.reset,
+-          resetValueElement, arrayRegOp.getInnerSymAttr());
+-      elementRegs.push_back(elementRegOp);
+-    }
+-    auto arrayCreateOp = rewriter.create<hw::ArrayCreateOp>(
+-        arrayRegOp.getLoc(), arrayRegOp.getType(),
+-        llvm::to_vector(llvm::map_range(elementRegs, [](seq::FirRegOp regOp) {
+-          return regOp.getResult();
+-        })));
+-    if (regInfo.svNameHint)
+-      setSVNameHint(arrayCreateOp, regInfo.svNameHint.value());
+-    rewriter.replaceOp(arrayRegOp, arrayCreateOp.getResult());
++    replaceRegister(rewriter, regOp, vsim::RegInfo(regOp), regOp.getNameAttr(),
++                    regOp.getInnerSymAttr(), regOp.getIsAsync());
+     return success();
+   }
+ };
+ 
+-struct SplitStructRegPattern : public OpRewritePattern<seq::FirRegOp> {
+-  using OpRewritePattern<seq::FirRegOp>::OpRewritePattern;
++struct PackAggregateMuxPattern : public OpRewritePattern<comb::MuxOp> {
++  using OpRewritePattern<comb::MuxOp>::OpRewritePattern;
++
++  LogicalResult matchAndRewrite(comb::MuxOp mux,
++                                PatternRewriter &rewriter) const override {
++    auto type = mux.getType();
++    if (type == vsim::getPackedType(type))
++      return failure();
++    auto loc = mux.getLoc();
++    auto lhs = vsim::packValue(rewriter, loc, mux.getTrueValue());
++    auto rhs = vsim::packValue(rewriter, loc, mux.getFalseValue());
++    auto packed = rewriter.create<comb::MuxOp>(loc, mux.getCond(), lhs, rhs);
++    packed.setTwoStateAttr(mux.getTwoStateAttr());
++    rewriter.replaceOp(mux, vsim::unpackValue(rewriter, loc, packed, type));
++    return success();
++  }
++};
++
++static Value getNotInput(Value value) {
++  auto xorOp = value.getDefiningOp<comb::XorOp>();
++  if (!xorOp || xorOp.getNumOperands() != 2)
++    return {};
++  for (unsigned i : {0, 1}) {
++    auto constant = xorOp.getOperand(i).getDefiningOp<hw::ConstantOp>();
++    if (constant && constant.getValue().isOne())
++      return xorOp.getOperand(1 - i);
++  }
++  return {};
++}
++
++// VSim evaluates known inputs as two-state values. A nested mux arm selected
++// under the same (or inverted) condition has only one reachable value.
++struct FoldGuardedMuxPattern : public OpRewritePattern<comb::MuxOp> {
++  using OpRewritePattern<comb::MuxOp>::OpRewritePattern;
+ 
+-  LogicalResult matchAndRewrite(seq::FirRegOp structRegOp,
++  static Value selectReachable(Value arm, Value condition, bool selected) {
++    auto inner = arm.getDefiningOp<comb::MuxOp>();
++    if (!inner)
++      return arm;
++    auto innerCondition = inner.getCond();
++    if (innerCondition == condition)
++      return selected ? inner.getTrueValue() : inner.getFalseValue();
++    if (getNotInput(condition) == innerCondition ||
++        getNotInput(innerCondition) == condition)
++      return selected ? inner.getFalseValue() : inner.getTrueValue();
++    return arm;
++  }
++
++  LogicalResult matchAndRewrite(comb::MuxOp mux,
+                                 PatternRewriter &rewriter) const override {
+-    vsim::RegInfo regInfo(structRegOp);
+-    auto structType = structRegOp.getType().dyn_cast<hw::StructType>();
+-    if (!structType)
++    auto cond = mux.getCond();
++    auto lhs = selectReachable(mux.getTrueValue(), cond, true);
++    auto rhs = selectReachable(mux.getFalseValue(), cond, false);
++    if (lhs == mux.getTrueValue() && rhs == mux.getFalseValue())
+       return failure();
+-    // TODO: implement struct reg splitting
++    auto replacement = rewriter.create<comb::MuxOp>(mux.getLoc(), cond, lhs, rhs);
++    replacement.setTwoStateAttr(mux.getTwoStateAttr());
++    rewriter.replaceOp(mux, replacement.getResult());
+     return success();
+   }
+ };
+ 
+ struct LoadSeqPass : public vsim::impl::LoadSeqBase<LoadSeqPass> {
+-  using vsim::impl::LoadSeqBase<LoadSeqPass>::LoadSeqBase;
++  using LoadSeqBase<LoadSeqPass>::LoadSeqBase;
++
++  void getDependentDialects(DialectRegistry &registry) const override {
++    registry.insert<comb::CombDialect, hw::HWDialect, seq::SeqDialect>();
++  }
++
+   void runOnOperation() override {
+     MLIRContext &ctx = getContext();
+     RewritePatternSet patterns(&ctx);
+     patterns.add<LowCompregToFirregPattern<seq::CompRegOp>>(&ctx);
+     patterns.add<LowCompregToFirregPattern<seq::CompRegClockEnabledOp>>(&ctx);
+-    patterns.add<SplitArrayRegPattern>(&ctx);
++    patterns.add<PackRegisterPattern>(&ctx);
++    patterns.add<PackAggregateMuxPattern>(&ctx);
++    patterns.add<FoldGuardedMuxPattern>(&ctx);
+     if (failed(applyPatternsAndFoldGreedily(getOperation(),
+                                             std::move(patterns)))) {
+       signalPassFailure();
+@@ -139,4 +153,4 @@ struct LoadSeqPass : public vsim::impl::LoadSeqBase<LoadSeqPass> {
+ 
+ std::unique_ptr<mlir::Pass> vsim::createLoadSeqPass() {
+   return std::make_unique<LoadSeqPass>();
+-}
+\ No newline at end of file
++}
+diff --git a/vsim/lib/Transforms/LowerSeqToVSim.cpp b/vsim/lib/Transforms/LowerSeqToVSim.cpp
+index a8f4da8..333f165 100644
+--- a/vsim/lib/Transforms/LowerSeqToVSim.cpp
++++ b/vsim/lib/Transforms/LowerSeqToVSim.cpp
+@@ -22,6 +22,7 @@
+ #include "vsim/VSimOps.h"
+ #include "vsim/VSimTypes.h"
+ #include "llvm/Support/Casting.h"
++#include "llvm/Support/MemoryBuffer.h"
+ 
+ #include <cassert>
+ #include <cstdint>
+@@ -34,6 +35,68 @@
+ using namespace mlir;
+ using namespace circt;
+ 
++static FailureOr<DenseIntElementsAttr>
++loadMemoryImage(seq::FirMemOp mem, IntegerType wordType, int64_t depth) {
++  auto init = mem.getInit();
++  if (!init)
++    return DenseIntElementsAttr();
++
++  auto path = init->getFilename().getValue();
++  auto file = llvm::MemoryBuffer::getFile(path);
++  if (!file) {
++    mem.emitError() << "cannot read memory initializer '" << path
++                    << "': " << file.getError().message();
++    return failure();
++  }
++
++  auto error = [&](StringRef reason) -> FailureOr<DenseIntElementsAttr> {
++    mem.emitError() << "invalid memory initializer '" << path << "': "
++                    << reason;
++    return failure();
++  };
++  unsigned radix = init->getIsBinary() ? 2 : 16;
++  unsigned width = wordType.getWidth();
++  SmallVector<APInt> words(depth, APInt(width, 0));
++  uint64_t address = 0;
++  StringRef remaining = file.get()->getBuffer();
++  while (!(remaining = remaining.ltrim()).empty()) {
++    if (remaining.consume_front("//")) {
++      remaining = remaining.split('\n').second;
++      continue;
++    }
++    if (remaining.consume_front("/*")) {
++      auto end = remaining.find("*/");
++      if (end == StringRef::npos)
++        return error("unterminated comment");
++      remaining = remaining.drop_front(end + 2);
++      continue;
++    }
++    auto token = remaining.take_front(remaining.find_first_of(" \t\r\n\v\f/"));
++    if (token.empty())
++      return error("unexpected '/'");
++    remaining = remaining.drop_front(token.size());
++    bool isAddress = token.consume_front("@");
++    std::string digits;
++    llvm::copy_if(token, std::back_inserter(digits),
++                  [](char c) { return c != '_'; });
++    if (isAddress) {
++      if (StringRef(digits).getAsInteger(16, address) ||
++          address >= words.size())
++        return error("address is outside the memory");
++      continue;
++    }
++    APInt word;
++    if (StringRef(digits).getAsInteger(radix, word) ||
++        word.getActiveBits() > width)
++      return error("word does not fit the memory element type");
++    if (address >= words.size())
++      return error("image has more words than the memory");
++    words[address++] = word.zextOrTrunc(width);
++  }
++  return DenseIntElementsAttr::get(RankedTensorType::get({depth}, wordType),
++                                   words);
++}
++
+ template <typename RegLike>
+ struct LowRegToStatePattern : public OpRewritePattern<RegLike> {
+   using OpRewritePattern<RegLike>::OpRewritePattern;
+@@ -90,13 +153,14 @@ struct LowFirmemPattern : public OpRewritePattern<seq::FirMemOp> {
+     seq::FirMemType firmem = firMemOp.getType().cast<seq::FirMemType>();
+ 
+     auto elementType = rewriter.getIntegerType(firmem.getWidth());
++    auto image = loadMemoryImage(firMemOp, elementType, firmem.getDepth());
++    if (failed(image))
++      return failure();
+ 
+-    uint32_t mask_bits;
+-    if (firmem.getMaskWidth().has_value()) {
+-      mask_bits = firmem.getMaskWidth().value();
+-    } else {
+-      mask_bits = elementType.getWidth();
+-    }
++    auto maskWidth = firmem.getMaskWidth().value_or(1);
++    if (!maskWidth || elementType.getWidth() % maskWidth)
++      return firMemOp.emitOpError("mask width must divide the data width");
++    auto bitsPerLane = elementType.getWidth() / maskWidth;
+ 
+     rewriter.setInsertionPoint(firMemOp);
+ 
+@@ -104,7 +168,7 @@ struct LowFirmemPattern : public OpRewritePattern<seq::FirMemOp> {
+     auto defMemOp = rewriter.create<vsim::DefMemOp>(
+         firMemOp.getLoc(),
+         rewriter.getType<vsim::MemType>(firmem.getDepth(), elementType),
+-        firMemOp.getName().value());
++        firMemOp.getName().value(), *image);
+ 
+     if (auto svNameHint = getSVNameHint(firMemOp)) {
+       setSVNameHint(defMemOp, svNameHint.value());
+@@ -142,12 +206,12 @@ struct LowFirmemPattern : public OpRewritePattern<seq::FirMemOp> {
+         mask = writeOp.getMask();
+       } else {
+         mask = rewriter.create<hw::ConstantOp>(
+-            writeOp.getLoc(), llvm::APInt::getAllOnes(mask_bits));
++            writeOp.getLoc(), llvm::APInt::getAllOnes(maskWidth));
+       }
+ 
+       rewriter.create<vsim::LowWriteMemOp>(
+           writeOp.getLoc(), defMemOp.getHandle(), writeOp.getAddress(),
+-          writeOp.getData(), en, mask, (uint64_t)mask_bits);
++          writeOp.getData(), en, mask, static_cast<uint64_t>(bitsPerLane));
+       rewriter.eraseOp(writeOp);
+     }
+ 
+diff --git a/vsim/lib/Transforms/LowerVSimToLLVM.cpp b/vsim/lib/Transforms/LowerVSimToLLVM.cpp
+index 1ce7315..787733b 100644
+--- a/vsim/lib/Transforms/LowerVSimToLLVM.cpp
++++ b/vsim/lib/Transforms/LowerVSimToLLVM.cpp
+@@ -3,6 +3,7 @@
+ #include "circt/Dialect/Comb/CombDialect.h"
+ #include "circt/Dialect/Comb/CombOps.h"
+ #include "circt/Dialect/HW/HWDialect.h"
++#include "circt/Dialect/HW/HWOps.h"
+ #include "circt/Support/LLVM.h"
+ #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
+ #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
+@@ -26,6 +27,7 @@
+ #include "mlir/Support/LLVM.h"
+ #include "mlir/Support/LogicalResult.h"
+ #include "mlir/Transforms/DialectConversion.h"
++#include "vsim/PackedTypes.h"
+ #include "vsim/VSimDialect.h"
+ #include "vsim/VSimOps.h"
+ #include "vsim/VSimTypes.h"
+@@ -72,30 +74,26 @@ struct DefStructOpLowering : public OpConversionPattern<vsim::DefStructOp> {
+     SmallVector<Value> fieldValues;
+ 
+     for (auto [idx, fieldType] : llvm::enumerate(structType.getBody())) {
+-      uint64_t field_index = idx;
++      Attribute init;
++      if (auto initOp = initValueMap.lookup(idx))
++        init = initOp.getValue();
+       llvm::TypeSwitch<mlir::Type, void>(fieldType)
+           .Case<IntegerType>([&](IntegerType intType) {
+-            uint64_t value = initValueMap.contains(field_index)
+-                                 ? initValueMap[field_index].getValue()
+-                                 : 0;
+-            auto zeroConst = rewriter.create<LLVM::ConstantOp>(
+-                op->getLoc(), intType, rewriter.getIntegerAttr(intType, value));
+-            fieldValues.push_back(zeroConst.getResult());
++            if (!init)
++              init = rewriter.getIntegerAttr(intType, 0);
++            fieldValues.push_back(
++                rewriter.create<LLVM::ConstantOp>(op->getLoc(), intType, init));
+           })
+           .Case<LLVM::LLVMArrayType>([&](LLVM::LLVMArrayType arrayType) {
+-            Type elemType = arrayType.getElementType();
+-            unsigned numElements = arrayType.getNumElements();
+-
+-            Value arrayValue =
+-                rewriter.create<LLVM::UndefOp>(op->getLoc(), arrayType);
+-            for (unsigned i = 0; i < numElements; ++i) {
+-              auto zeroConst = rewriter.create<LLVM::ConstantOp>(
+-                  op->getLoc(), elemType, rewriter.getIntegerAttr(elemType, 0));
+-              arrayValue = rewriter.create<LLVM::InsertValueOp>(
+-                  op->getLoc(), arrayValue, zeroConst.getResult(),
+-                  rewriter.getDenseI64ArrayAttr({static_cast<int64_t>(i)}));
++            if (!init) {
++              auto elemType = cast<IntegerType>(arrayType.getElementType());
++              auto size = static_cast<int64_t>(arrayType.getNumElements());
++              init = DenseIntElementsAttr::get(
++                  RankedTensorType::get({size}, elemType),
++                  APInt(elemType.getWidth(), 0));
+             }
+-            fieldValues.push_back(arrayValue);
++            fieldValues.push_back(rewriter.create<LLVM::ConstantOp>(
++                op->getLoc(), arrayType, init));
+           })
+           .Default([&](mlir::Type) {
+             assert(false &&
+@@ -419,12 +417,47 @@ struct LoweringVSimToLLVMPass
+   using LowerVSimToLLVMBase<LoweringVSimToLLVMPass>::LowerVSimToLLVMBase;
+ 
+   void getDependentDialects(mlir::DialectRegistry &registry) const final {
+-    registry.insert<LLVM::LLVMDialect>();
++    registry.insert<comb::CombDialect, hw::HWDialect, LLVM::LLVMDialect>();
+   }
+ 
+   void runOnOperation() override {
+ 
+     ModuleOp mod = getOperation();
++    // Hardware aggregate bitcasts use contiguous bits. LLVM arrays and
++    // structs may pad fields, so a machine-memory bitcast changes the value.
++    IRRewriter rewriter(&getContext());
++    mod.walk([&](hw::BitcastOp bitcast) {
++      auto input = bitcast.getInput();
++      auto packedType = vsim::getPackedType(input.getType());
++      if (!isa<IntegerType>(packedType) ||
++          packedType != vsim::getPackedType(bitcast.getType()))
++        return;
++      auto loc = bitcast.getLoc();
++      rewriter.setInsertionPoint(bitcast);
++      auto bits = vsim::packValue(rewriter, loc, input);
++      rewriter.replaceOp(
++          bitcast, vsim::unpackValue(rewriter, loc, bits, bitcast.getType()));
++    });
++
++    // LLVM division by zero is undefined even when a later mux discards
++    // the quotient. Keep the machine divisor valid and give the undefined
++    // hardware case a deterministic zero in VSim's two-state execution.
++    mod.walk([&](comb::DivUOp division) {
++      auto loc = division.getLoc();
++      auto type = cast<IntegerType>(division.getType());
++      auto rhs = division.getRhs();
++      rewriter.setInsertionPoint(division);
++      auto zero = rewriter.create<LLVM::ConstantOp>(loc, type, 0);
++      auto one = rewriter.create<LLVM::ConstantOp>(loc, type, 1);
++      auto isZero = rewriter.create<LLVM::ICmpOp>(
++          loc, LLVM::ICmpPredicate::eq, rhs, zero);
++      auto divisor = rewriter.create<LLVM::SelectOp>(loc, isZero, one, rhs);
++      auto quotient =
++          rewriter.create<LLVM::UDivOp>(loc, division.getLhs(), divisor);
++      rewriter.replaceOpWithNewOp<LLVM::SelectOp>(division, isZero, zero,
++                                                 quotient);
++    });
++
+     VSimTypeConverter typeConverter;
+     {
+       RewritePatternSet patterns(&getContext());
+@@ -461,4 +494,4 @@ struct LoweringVSimToLLVMPass
+ 
+ std::unique_ptr<mlir::Pass> vsim::createLowerVSimToLLVMPass() {
+   return std::make_unique<LoweringVSimToLLVMPass>();
+-}
+\ No newline at end of file
++}
+diff --git a/vsim/lib/Transforms/ModuleToFunc.cpp b/vsim/lib/Transforms/ModuleToFunc.cpp
+index 005e33b..c2e5297 100644
+--- a/vsim/lib/Transforms/ModuleToFunc.cpp
++++ b/vsim/lib/Transforms/ModuleToFunc.cpp
+@@ -12,6 +12,7 @@
+ #include "mlir/Support/LLVM.h"
+ #include "mlir/Support/LogicalResult.h"
+ 
++#include "circt/Dialect/Comb/CombOps.h"
+ #include "circt/Dialect/HW/HWInstanceGraph.h"
+ #include "circt/Dialect/HW/HWOpInterfaces.h"
+ #include "circt/Dialect/HW/HWOps.h"
+@@ -25,6 +26,7 @@
+ #include "llvm/Support/Casting.h"
+ 
+ #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
++#include "vsim/PackedTypes.h"
+ #include "vsim/VSimOps.h"
+ #include "vsim/VSimTypes.h"
+ 
+@@ -141,8 +143,10 @@ struct ModuleOpLowering : public OpRewritePattern<hw::HWModuleOp> {
+     SmallVector<Operation *> sortedOps;
+     topoInfo.topoSort(module, sortedOps);
+ 
+-    auto inputTypes = module.getInputTypes();
+-    auto outputTypes = module.getOutputTypes();
++    auto inputTypes = llvm::map_to_vector(module.getInputTypes(),
++                                         vsim::getPackedType);
++    auto outputTypes = llvm::map_to_vector(module.getOutputTypes(),
++                                          vsim::getPackedType);
+ 
+     rewriter.setInsertionPoint(module);
+ 
+@@ -164,7 +168,8 @@ struct ModuleOpLowering : public OpRewritePattern<hw::HWModuleOp> {
+       auto portName = module.getPort(portId).getName();
+       funcOp.setArgAttr(argIndex, "vsim.input_name",
+                         rewriter.getStringAttr(portName));
+-      mapping.map(inputVal, arg);
++      mapping.map(inputVal, vsim::unpackValue(rewriter, arg.getLoc(), arg,
++                                             inputVal.getType()));
+       argIndex++;
+     }
+ 
+@@ -201,7 +206,8 @@ struct ModuleOpLowering : public OpRewritePattern<hw::HWModuleOp> {
+ 
+     for (auto operand : outputOp.getOperands()) {
+       Value returnValue = mapping.lookupOrDefault(operand);
+-      returnValues.push_back(returnValue);
++      returnValues.push_back(
++          vsim::packValue(rewriter, outputOp.getLoc(), returnValue));
+     }
+ 
+     rewriter.create<func::ReturnOp>(outputOp.getLoc(), returnValues);
+@@ -230,11 +236,19 @@ struct LowerModuleToFuncPass
+   using LowerModuleToFuncBase<LowerModuleToFuncPass>::LowerModuleToFuncBase;
+ 
+   void getDependentDialects(mlir::DialectRegistry &registry) const final {
+-    registry.insert<func::FuncDialect>();
++    registry.insert<comb::CombDialect, func::FuncDialect, hw::HWDialect>();
+   }
+ 
+   void runOnOperation() override {
+     mlir::ModuleOp mod = getOperation();
++    for (auto module : mod.getOps<hw::HWModuleOp>()) {
++      for (const auto &port : module.getModuleType().getPorts()) {
++        if (hw::getBitWidth(port.type) == 0) {
++          module.emitOpError("does not support zero-width ports");
++          return signalPassFailure();
++        }
++      }
++    }
+     mod->walk([&](hw::HWModuleOp mod) { inlineExternalModule(mod); });
+     RewritePatternSet patterns(&getContext());
+     patterns.add<ModuleOpLowering>(&getContext());
+diff --git a/vsim/lib/Transforms/PackedTypes.cpp b/vsim/lib/Transforms/PackedTypes.cpp
+new file mode 100644
+index 0000000..e7d8668
+--- /dev/null
++++ b/vsim/lib/Transforms/PackedTypes.cpp
+@@ -0,0 +1,68 @@
++#include "vsim/PackedTypes.h"
++
++#include "circt/Dialect/Comb/CombOps.h"
++#include "circt/Dialect/HW/HWOps.h"
++#include "llvm/ADT/Sequence.h"
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/Support/MathExtras.h"
++
++using namespace circt;
++using namespace mlir;
++
++Type vsim::getPackedType(Type type) {
++  if (!isa<hw::ArrayType, hw::StructType>(type))
++    return type;
++  return IntegerType::get(type.getContext(), hw::getBitWidth(type));
++}
++
++Value vsim::packValue(OpBuilder &builder, Location loc, Value value) {
++  auto type = value.getType();
++  if (getPackedType(type) == type)
++    return value;
++
++  SmallVector<Value> fields;
++  if (auto structure = dyn_cast<hw::StructType>(type)) {
++    for (const auto &field : structure.getElements()) {
++      Value extracted = builder.create<hw::StructExtractOp>(loc, value, field);
++      fields.push_back(packValue(builder, loc, extracted));
++    }
++  } else {
++    auto array = cast<hw::ArrayType>(type);
++    auto indexType = builder.getIntegerType(
++        std::max(1u, llvm::Log2_64_Ceil(array.getNumElements())));
++    for (auto i : llvm::reverse(llvm::seq(array.getNumElements()))) {
++      Value index = builder.create<hw::ConstantOp>(loc, indexType, i);
++      Value element = builder.create<hw::ArrayGetOp>(loc, value, index);
++      fields.push_back(packValue(builder, loc, element));
++    }
++  }
++  return builder.create<comb::ConcatOp>(loc, getPackedType(type), fields);
++}
++
++Value vsim::unpackValue(OpBuilder &builder, Location loc, Value bits, Type type) {
++  if (bits.getType() == type)
++    return bits;
++
++  SmallVector<Value> fields;
++  auto offset = hw::getBitWidth(type);
++  auto extract = [&](Type fieldType) {
++    auto fieldBitsType = cast<IntegerType>(getPackedType(fieldType));
++    offset -= fieldBitsType.getWidth();
++    Value fieldBits = bits;
++    if (fieldBitsType != bits.getType())
++      fieldBits =
++          builder.create<comb::ExtractOp>(loc, fieldBitsType, bits, offset);
++    fields.push_back(unpackValue(builder, loc, fieldBits, fieldType));
++  };
++
++  if (auto structure = dyn_cast<hw::StructType>(type)) {
++    for (const auto &field : structure.getElements())
++      extract(field.type);
++    return builder.create<hw::StructCreateOp>(loc, type, fields);
++  }
++
++  auto array = cast<hw::ArrayType>(type);
++  for (size_t i = 0; i < array.getNumElements(); ++i)
++    extract(array.getElementType());
++  return builder.create<hw::ArrayCreateOp>(loc, type, fields);
++}
+diff --git a/vsim/test/aggregate-registers.c b/vsim/test/aggregate-registers.c
+new file mode 100644
+index 0000000..34e1ce9
+--- /dev/null
++++ b/vsim/test/aggregate-registers.c
+@@ -0,0 +1,67 @@
++#ifdef TEST_PORTS
++#include "AggregatePorts.h"
++#elif defined(TEST_SCOPED_PORTS)
++#include "ScopedPorts.h"
++#elif defined(TEST_MUX)
++#include "AggregateMux.h"
++#else
++#include "AggregateState.h"
++#endif
++
++#include <stdio.h>
++
++int main(void) {
++#ifdef TEST_PORTS
++  const uint32_t tag = 5;
++  const uint32_t hi = 0xB2;
++  const uint32_t lo = 0x1D;
++  EvalContext out = AggregatePorts((tag << 16) | (hi << 8) | lo);
++  if (out.b != ((tag << 16) | (lo << 8) | hi)) {
++    fprintf(stderr, "incorrect aggregate result: %x\n", out.b);
++    return 1;
++  }
++#elif defined(TEST_SCOPED_PORTS)
++  const uint32_t value = 0x5B21D;
++  EvalContext out = ScopedPorts(value);
++  if (out.b != value) {
++    fprintf(stderr, "incorrect type aliased result: %x\n", out.b);
++    return 1;
++  }
++#elif defined(TEST_MUX)
++  const uint16_t a = 0xA783;
++  const uint16_t b = 0x5BC9;
++  EvalContext left = AggregateMux(1, a, b);
++  EvalContext right = AggregateMux(0, a, b);
++  if (left.selected != a || right.selected != b) {
++    fprintf(stderr, "wrong aggregate mux: %x/%x\n", left.selected,
++            right.selected);
++    return 1;
++  }
++#else
++  const uint8_t pattern[][5] = {
++      {1, 0, 1, 0xCE, 0xA2}, {0, 1, 6, 0x78, 0x23},
++      {0, 0, 3, 0xD0, 0xEE}, {0, 0, 2, 0x99, 0xF0},
++      {1, 1, 1, 0x01, 0x02}, {0, 0, 7, 0x9F, 0xE7},
++      {0, 1, 7, 0x9F, 0xE7}, {0, 1, 0, 0x6A, 0x18}};
++  uint8_t tag = 0, hi = 0, lo = 0;
++  for (unsigned i = 0; i < sizeof(pattern) / sizeof(pattern[0]); ++i) {
++    const uint8_t *in = pattern[i];
++    EvalContext out = AggregateState(in[0], in[1], in[2], in[3], in[4]);
++    if (i && (out.qtag != tag || out.qhi != hi || out.qlo != lo)) {
++      fprintf(stderr, "cycle %u: got %x/%x/%x, expected %x/%x/%x\n",
++              i, out.qtag, out.qhi, out.qlo, tag, hi, lo);
++      return 1;
++    }
++    if (in[0]) {
++      tag = 5;
++      hi = 164;
++      lo = 55;
++    } else if (in[1]) {
++      tag = in[2];
++      hi = in[3];
++      lo = in[4];
++    }
++  }
++#endif
++  return 0;
++}
+diff --git a/vsim/test/aggregate-registers.mlir b/vsim/test/aggregate-registers.mlir
+new file mode 100644
+index 0000000..3926714
+--- /dev/null
++++ b/vsim/test/aggregate-registers.mlir
+@@ -0,0 +1,34 @@
++hw.module @AggregateState(in %clk : !seq.clock, in %rst : i1, in %en : i1,
++                          in %tag : i3, in %hi : i8, in %lo : i8,
++                          out qtag : i3, out qhi : i8, out qlo : i8) {
++  %pair = hw.array_create %hi, %lo : i8
++  %data = hw.struct_create (%tag, %pair) : !hw.struct<tag: i3, data: !hw.array<2xi8>>
++  %reset = hw.aggregate_constant [5 : i3, [164 : i8, 55 : i8]] : !hw.struct<tag: i3, data: !hw.array<2xi8>>
++  %q = seq.compreg.ce %data, %clk, %en reset %rst, %reset : !hw.struct<tag: i3, data: !hw.array<2xi8>>
++  %qtag = hw.struct_extract %q["tag"] : !hw.struct<tag: i3, data: !hw.array<2xi8>>
++  %values = hw.struct_extract %q["data"] : !hw.struct<tag: i3, data: !hw.array<2xi8>>
++  %zero = hw.constant 0 : i1
++  %one = hw.constant 1 : i1
++  %hi_out = hw.array_get %values[%one] : !hw.array<2xi8>, i1
++  %lo_out = hw.array_get %values[%zero] : !hw.array<2xi8>, i1
++  hw.output %qtag, %hi_out, %lo_out : i3, i8, i8
++}
++
++hw.module @AggregatePorts(in %a : !hw.struct<tag: i3, data: !hw.array<2xi8>>,
++                          out b : !hw.struct<tag: i3, data: !hw.array<2xi8>>) {
++  %tag = hw.struct_extract %a["tag"] : !hw.struct<tag: i3, data: !hw.array<2xi8>>
++  %values = hw.struct_extract %a["data"] : !hw.struct<tag: i3, data: !hw.array<2xi8>>
++  %zero = hw.constant 0 : i1
++  %one = hw.constant 1 : i1
++  %lo = hw.array_get %values[%zero] : !hw.array<2xi8>, i1
++  %hi = hw.array_get %values[%one] : !hw.array<2xi8>, i1
++  %swapped = hw.array_create %lo, %hi : i8
++  %b = hw.struct_create (%tag, %swapped) : !hw.struct<tag: i3, data: !hw.array<2xi8>>
++  hw.output %b : !hw.struct<tag: i3, data: !hw.array<2xi8>>
++}
++
++hw.module @AggregateMux(in %condition : i1, in %a : !hw.array<2xi8>,
++                        in %b : !hw.array<2xi8>, out selected : !hw.array<2xi8>) {
++  %value = comb.mux %condition, %a, %b : !hw.array<2xi8>
++  hw.output %value : !hw.array<2xi8>
++}
+diff --git a/vsim/test/aggregate-registers.sh b/vsim/test/aggregate-registers.sh
+new file mode 100644
+index 0000000..c3a33bc
+--- /dev/null
++++ b/vsim/test/aggregate-registers.sh
+@@ -0,0 +1,29 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++top=$1
++vsim=$(command -v "$2")
++vsim=$(cd "$(dirname "$vsim")" && pwd)/$(basename "$vsim")
++clang=$(command -v "$3")
++clang=$(cd "$(dirname "$clang")" && pwd)/$(basename "$clang")
++test_dir=$(cd "$(dirname "$0")" && pwd)
++work=$(mktemp -d)
++trap 'rm -rf -- "$work"' EXIT
++cd "$work"
++
++flags=()
++design=aggregate-registers.mlir
++case "$top" in
++    AggregateState) ;;
++    AggregatePorts) flags+=(-DTEST_PORTS);;
++    AggregateMux) flags+=(-DTEST_MUX);;
++    ScopedPorts) flags+=(-DTEST_SCOPED_PORTS); design=scoped-ports.mlir;;
++    *) exit 2;;
++esac
++
++"$vsim" "$test_dir/$design" -top "$top" -o design.ll \
++    --out-header "$top.h" --out-driver generated.cpp
++"$clang" -O2 -Wno-override-module -c design.ll -o design.o
++"$clang" -I. -O2 "${flags[@]}" "$test_dir/aggregate-registers.c" design.o -o check
++./check
++printf 'aggregate regression passed: %s\n' "$top"
+diff --git a/vsim/test/driver-interface.c b/vsim/test/driver-interface.c
+new file mode 100644
+index 0000000..79b104e
+--- /dev/null
++++ b/vsim/test/driver-interface.c
+@@ -0,0 +1,38 @@
++#ifdef TEST_MIXED
++#include "mixed.h"
++#else
++#include "pair.h"
++#endif
++
++#include <stdio.h>
++#include <string.h>
++
++int main(void) {
++#ifdef TEST_MIXED
++  uint8_t bytes[17] = {0xB9, 0xE2, 0x7E, 0xDD, 0x11, 0xCE, 0xA8, 0x19,
++                       0x6A, 0xBA, 0x23, 0x30, 0x1D, 0x14, 0xCD, 0x51, 1};
++#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++  for (unsigned i = 0; i < sizeof(bytes) / 2; ++i) {
++    uint8_t saved = bytes[i];
++    bytes[i] = bytes[sizeof(bytes) - i - 1];
++    bytes[sizeof(bytes) - i - 1] = saved;
++  }
++#endif
++  __uint128_t big = ((__uint128_t)1 << 64) | UINT64_C(0xDEADBEEFDEADBEEF);
++  uint64_t word = UINT64_C(0x71223344778899AA);
++  EvalContext out = Mixed(1, 0x1A2, 0x1CCDD, word, big, bytes);
++  if (out.obit != 1 || out.osmall != 0x1A2 || out.omid != 0x1CCDD ||
++      out.oword != word || out.obig != big ||
++      memcmp(out.obytes, bytes, sizeof(bytes)) != 0) {
++    fputs("mixed-width outputs do not match the inputs\n", stderr);
++    return 1;
++  }
++#else
++  EvalContext out = Pair(0x12345678, 0xDEADBEEF);
++  if (out.first != 0x12345678 || out.second != 0xDEADBEEF) {
++    fprintf(stderr, "wrong pair: %08x %08x\n", out.first, out.second);
++    return 1;
++  }
++#endif
++  return 0;
++}
+diff --git a/vsim/test/driver-interface.mlir b/vsim/test/driver-interface.mlir
+new file mode 100644
+index 0000000..9fe4e19
+--- /dev/null
++++ b/vsim/test/driver-interface.mlir
+@@ -0,0 +1,12 @@
++hw.module @Pair(in %vsim_ciface_Pair : i32, in %EvalContext : i32,
++                out first : i32, out second : i32) {
++  hw.output %vsim_ciface_Pair, %EvalContext : i32, i32
++}
++
++hw.module @Mixed(in %bit : i1, in %small : i9, in %mid : i17,
++                 in %word : i63, in %big : i65, in %bytes : i129,
++                 out obit : i1, out osmall : i9, out omid : i17,
++                 out oword : i63, out obig : i65, out obytes : i129) {
++  hw.output %bit, %small, %mid, %word, %big, %bytes :
++    i1, i9, i17, i63, i65, i129
++}
+diff --git a/vsim/test/driver-interface.sh b/vsim/test/driver-interface.sh
+new file mode 100644
+index 0000000..1acf8a0
+--- /dev/null
++++ b/vsim/test/driver-interface.sh
+@@ -0,0 +1,54 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++mode=$1
++vsim=$(command -v "$2")
++vsim=$(cd "$(dirname "$vsim")" && pwd)/$(basename "$vsim")
++clang=$(command -v "$3")
++clang=$(cd "$(dirname "$clang")" && pwd)/$(basename "$clang")
++test_dir=$(cd "$(dirname "$0")" && pwd)
++work=$(mktemp -d)
++trap 'rm -rf -- "$work"' EXIT
++cd "$work"
++
++if [[ $mode == cli ]]; then
++    reject_unpaired_option() {
++        local option=$1
++        if "$vsim" "$test_dir/driver-interface.mlir" -top Pair -o design.ll \
++            "--out-$option=partial" > stdout.log 2> stderr.log; then
++            echo "--out-$option alone returned success" >&2
++            cat stderr.log >&2
++            exit 1
++        fi
++        grep -F 'specified without' stderr.log
++    }
++    for option in header driver; do
++        reject_unpaired_option "$option"
++        if [[ -e design.ll || -e partial ]]; then
++            echo "--out-$option alone left a partial output" >&2
++            exit 1
++        fi
++    done
++    echo 'existing LLVM output' > sentinel
++    cp sentinel design.ll
++    reject_unpaired_option header
++    cmp sentinel design.ll
++    exit 0
++fi
++
++[[ $mode == abi ]]
++for top in Pair Mixed; do
++    stem=$(printf '%s' "$top" | tr '[:upper:]' '[:lower:]')
++    "$vsim" "$test_dir/driver-interface.mlir" -top "$top" -o "$stem.ll" \
++        --out-header "$stem.h" --out-driver "$stem.cpp"
++    "$clang" -O2 -Wno-override-module -c "$stem.ll" -o design.o
++    flags=()
++    if [[ $top == Mixed ]]; then
++        flags+=(-DTEST_MIXED)
++    fi
++    for language in c c++; do
++        "$clang" -I. -O2 "${flags[@]}" -x "$language" \
++            "$test_dir/driver-interface.c" -x none design.o -o check
++        ./check
++    done
++done
+diff --git a/vsim/test/guarded-mux.mlir b/vsim/test/guarded-mux.mlir
+new file mode 100644
+index 0000000..239096a
+--- /dev/null
++++ b/vsim/test/guarded-mux.mlir
+@@ -0,0 +1,31 @@
++hw.module @GuardedDivide(in %a : i8, in %b : i8, out q : i8) {
++  %zero = hw.constant 0 : i8
++  %one = hw.constant true
++  %nonzero = comb.icmp ne %b, %zero : i8
++  %zero_divisor = comb.xor %nonzero, %one : i1
++  %division = comb.divu %a, %b : i8
++  %unknown = sv.constantX : i8
++  %partial = comb.mux %nonzero, %division, %unknown : i8
++  %value = comb.mux %zero_divisor, %zero, %partial : i8
++  hw.output %value : i8
++}
++
++hw.module @ReachableUnknown(in %choose : i1, in %a : i8, out q : i8) {
++  %unknown = sv.constantX : i8
++  %value = comb.mux %choose, %a, %unknown : i8
++  hw.output %value : i8
++}
++
++hw.module @GuardedArithmetic(in %a : i8, in %b : i8, out q : i8) {
++  %zero = hw.constant 0 : i8
++  %one = hw.constant 1 : i8
++  %nonzero = comb.icmp ne %b, %zero : i8
++  %division = comb.divu %a, %b : i8
++  %sum = comb.add %division, %one : i8
++  %value = comb.mux %nonzero, %sum, %zero : i8
++  hw.output %value : i8
++}
++hw.module @UnsignedDivide(in %a : i8, in %b : i8, out q : i8) {
++  %quotient = comb.divu %a, %b : i8
++  hw.output %quotient : i8
++}
+diff --git a/vsim/test/guarded-mux.sh b/vsim/test/guarded-mux.sh
+new file mode 100644
+index 0000000..d1563b8
+--- /dev/null
++++ b/vsim/test/guarded-mux.sh
+@@ -0,0 +1,47 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++vsim=$(command -v "$1")
++vsim=$(cd "$(dirname "$vsim")" && pwd)/$(basename "$vsim")
++clang=$(command -v "$2")
++clang=$(cd "$(dirname "$clang")" && pwd)/$(basename "$clang")
++test_dir=$(cd "$(dirname "$0")" && pwd)
++work=$(mktemp -d)
++trap 'rm -rf -- "$work"' EXIT
++cd "$work"
++
++cat > check.c <<'C'
++#include "design.h"
++#include <stdio.h>
++int main(void) {
++  for (unsigned a = 0; a < 256; ++a) {
++    for (unsigned b = 0; b < 256; ++b) {
++      unsigned expected = b ? (a / b + OFFSET) & 255 : 0;
++      if (EVALUATE(a, b).q != expected) {
++        fprintf(stderr, "incorrect quotient for %u/%u\n", a, b);
++        return 1;
++      }
++    }
++  }
++  return 0;
++}
++C
++for top in GuardedDivide GuardedArithmetic UnsignedDivide; do
++    offset=0
++    if [[ $top == GuardedArithmetic ]]; then offset=1; fi
++    "$vsim" "$test_dir/guarded-mux.mlir" -top "$top" -o design.ll \
++        --out-header design.h --out-driver generated.cpp
++    for opt in -O0 -O2; do
++        "$clang" "$opt" -Wno-override-module -DEVALUATE="$top" -DOFFSET="$offset" \
++            check.c design.ll -o check
++        ./check
++    done
++done
++if "$vsim" "$test_dir/guarded-mux.mlir" -top ReachableUnknown -o bad.ll \
++    > stdout.log 2> stderr.log; then
++    echo "VSim accepted a reachable unknown" >&2
++    exit 1
++fi
++grep -F 'sv.constantX' stderr.log
++test ! -e bad.ll
++printf 'guarded mux regression passed\n'
+diff --git a/vsim/test/memory-init.c b/vsim/test/memory-init.c
+new file mode 100644
+index 0000000..fe2d915
+--- /dev/null
++++ b/vsim/test/memory-init.c
+@@ -0,0 +1,70 @@
++#ifdef TEST_INIT
++#include "MemoryInit.h"
++#define RUN MemoryInit
++#elif defined(TEST_WIDE_PRESET)
++#include "WidePreset.h"
++#elif defined(TEST_DELAYED)
++#include "DelayedMemory.h"
++#elif defined(TEST_MASKED)
++#include "MaskedMemory.h"
++#else
++#include "MemoryWrite.h"
++#define RUN MemoryWrite
++#endif
++
++#include <stdio.h>
++
++int main(void) {
++#ifdef TEST_WIDE_PRESET
++  __uint128_t start = ((__uint128_t)1 << 100) | 7;
++  if (WidePreset(21).q != start || WidePreset(41).q != 21 ||
++      WidePreset(0).q != 41) {
++    fputs("wrong resetless or wide preset register output\n", stderr);
++    return 1;
++  }
++#elif defined(TEST_DELAYED)
++  const uint8_t addresses[] = {0, 0, 0, 1};
++  const uint16_t expected[] = {0x8021, 0x8021, 0x7777, 0xBEEF};
++  for (unsigned i = 0; i < sizeof(addresses); ++i) {
++    uint16_t actual = DelayedMemory(addresses[i]).value;
++    if (actual != expected[i]) {
++      fprintf(stderr, "delayed write at cycle %u: got %04x, expected %04x\n",
++              i, actual, expected[i]);
++      return 1;
++    }
++  }
++#elif defined(TEST_MASKED)
++  const uint16_t data[] = {0xFABE, 0x5700, 0x9999, 0xCDEF, 0};
++  const uint8_t masks[] = {1, 2, 0, 3, 0};
++  const uint16_t expected[] = {0x8021, 0x80BE, 0x57BE, 0x57BE, 0xCDEF};
++  for (unsigned i = 0; i < sizeof(masks); ++i) {
++    uint16_t actual = MaskedMemory(0, data[i], masks[i]).value;
++    if (actual != expected[i]) {
++      fprintf(stderr, "masked write at cycle %u: got %04x, expected %04x\n",
++              i, actual, expected[i]);
++      return 1;
++    }
++  }
++#else
++#ifdef TEST_INIT
++  uint16_t memory[4] = {0x8021, 0xBEEF, 0x1234, 0xF00D};
++#else
++  uint16_t memory[4] = {0};
++#endif
++  const uint8_t addresses[] = {0, 1, 2, 2, 2, 1, 1, 1, 3, 0};
++  const uint8_t enables[] = {0, 0, 1, 0, 0, 1, 0, 0, 0, 0};
++  const uint16_t data[] = {0, 0, 0xA55A, 0, 0, 1, 0, 0, 0, 0};
++  for (unsigned i = 0; i < sizeof(addresses); ++i) {
++    uint8_t addr = addresses[i];
++    uint16_t actual = RUN(addr, data[i], enables[i]).value;
++    if (actual != memory[addr]) {
++      fprintf(stderr, "cycle %u: got %04x, expected %04x\n", i, actual,
++              memory[addr]);
++      return 1;
++    }
++    if (enables[i])
++      memory[addr] = data[i];
++  }
++#endif
++  return 0;
++}
+diff --git a/vsim/test/memory-init.mlir b/vsim/test/memory-init.mlir
+new file mode 100644
+index 0000000..6b2aa2b
+--- /dev/null
++++ b/vsim/test/memory-init.mlir
+@@ -0,0 +1,41 @@
++hw.module @MemoryInit(in %clock : !seq.clock, in %addr : i2, in %data : i16,
++                      in %we : i1, out value : i16) {
++  %mem = seq.firmem 0, 1, old, port_order {
++      init = #seq.firmem.init<"memory-init.hex", false, false>} : <4 x 16>
++  %word = seq.firmem.read_port %mem[%addr], clock %clock : <4 x 16>
++  seq.firmem.write_port %mem[%addr] = %data, clock %clock enable %we : <4 x 16>
++  hw.output %word : i16
++}
++
++hw.module @MemoryWrite(in %clock : !seq.clock, in %addr : i2, in %data : i16,
++                       in %we : i1, out value : i16) {
++  %mem = seq.firmem 0, 1, old, port_order : <4 x 16>
++  %word = seq.firmem.read_port %mem[%addr], clock %clock : <4 x 16>
++  seq.firmem.write_port %mem[%addr] = %data, clock %clock enable %we : <4 x 16>
++  hw.output %word : i16
++}
++
++hw.module @WidePreset(in %clock : !seq.clock, in %d : i128, out q : i128) {
++  %start = hw.constant 1267650600228229401496703205383 : i128
++  %q = seq.compreg %d, %clock powerOn %start : i128
++  hw.output %q : i128
++}
++
++hw.module @DelayedMemory(in %clock : !seq.clock, in %addr : i2, out value : i16) {
++  %zero = hw.constant 0 : i2
++  %data = hw.constant 30583 : i16
++  %mem = seq.firmem 0, 2, old, port_order {
++      init = #seq.firmem.init<"memory-init.hex", false, false>} : <4 x 16>
++  %word = seq.firmem.read_port %mem[%addr], clock %clock : <4 x 16>
++  seq.firmem.write_port %mem[%zero] = %data, clock %clock : <4 x 16>
++  hw.output %word : i16
++}
++
++hw.module @MaskedMemory(in %clock : !seq.clock, in %addr : i2, in %data : i16,
++                        in %mask : i2, out value : i16) {
++  %mem = seq.firmem 0, 1, old, port_order {
++      init = #seq.firmem.init<"memory-init.hex", false, false>} : <4 x 16, mask 2>
++  %word = seq.firmem.read_port %mem[%addr], clock %clock : <4 x 16, mask 2>
++  seq.firmem.write_port %mem[%addr] = %data, clock %clock mask %mask : <4 x 16, mask 2>, i2
++  hw.output %word : i16
++}
+diff --git a/vsim/test/memory-init.sh b/vsim/test/memory-init.sh
+new file mode 100644
+index 0000000..a9cbd3c
+--- /dev/null
++++ b/vsim/test/memory-init.sh
+@@ -0,0 +1,48 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++top=$1
++vsim=$(command -v "$2")
++vsim=$(cd "$(dirname "$vsim")" && pwd)/$(basename "$vsim")
++clang=$(command -v "$3")
++clang=$(cd "$(dirname "$clang")" && pwd)/$(basename "$clang")
++test_dir=$(cd "$(dirname "$0")" && pwd)
++work=$(mktemp -d)
++trap 'rm -rf -- "$work"' EXIT
++cd "$work"
++
++flags=()
++case "$top" in
++    MemoryInit|DelayedMemory|MaskedMemory)
++        cat > memory-init.hex <<'HEX'
++// The low and high addresses intentionally appear out of order.
++@2 12_34 f00d
++@0 8021 /* comment */ beef
++HEX
++        case "$top" in
++            MemoryInit) flags+=(-DTEST_INIT);;
++            DelayedMemory) flags+=(-DTEST_DELAYED);;
++            MaskedMemory) flags+=(-DTEST_MASKED);;
++        esac
++        ;;
++    MemoryWrite) ;;
++    WidePreset) flags+=(-DTEST_WIDE_PRESET);;
++    MissingImage)
++        if "$vsim" "$test_dir/memory-init.mlir" -top MemoryInit -o wrong.ll \
++            > stdout.log 2> stderr.log; then
++            echo "VSim accepted a missing initializer" >&2
++            exit 1
++        fi
++        grep -F 'memory-init.hex' stderr.log
++        test ! -e wrong.ll
++        exit 0
++        ;;
++    *) exit 2;;
++esac
++
++"$vsim" "$test_dir/memory-init.mlir" -top "$top" -o design.ll \
++    --out-header "$top.h" --out-driver generated.cpp
++"$clang" -O2 -Wno-override-module -c design.ll -o design.o
++"$clang" -I. -O2 "${flags[@]}" "$test_dir/memory-init.c" design.o -o check
++./check
++printf 'memory regression passed: %s\n' "$top"
+diff --git a/vsim/test/packed-bitcast.mlir b/vsim/test/packed-bitcast.mlir
+new file mode 100644
+index 0000000..a3810f0
+--- /dev/null
++++ b/vsim/test/packed-bitcast.mlir
+@@ -0,0 +1,8 @@
++hw.module @BitcastArray(in %data : i4, in %index : i2, out bit : i1) {
++  %array = hw.bitcast %data : (i4) -> !hw.array<4xi1>
++  %bit = hw.array_get %array[%index] : !hw.array<4xi1>, i2
++  hw.output %bit : i1
++}
++hw.module @EmptyPort(in %empty : !hw.array<0xi8>, out result : !hw.array<0xi8>) {
++  hw.output %empty : !hw.array<0xi8>
++}
+diff --git a/vsim/test/packed-bitcast.sh b/vsim/test/packed-bitcast.sh
+new file mode 100644
+index 0000000..67ff87e
+--- /dev/null
++++ b/vsim/test/packed-bitcast.sh
+@@ -0,0 +1,40 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++vsim=$(command -v "$1")
++vsim=$(cd "$(dirname "$vsim")" && pwd)/$(basename "$vsim")
++clang=$(command -v "$2")
++clang=$(cd "$(dirname "$clang")" && pwd)/$(basename "$clang")
++test_dir=$(cd "$(dirname "$0")" && pwd)
++work=$(mktemp -d)
++trap 'rm -rf -- "$work"' EXIT
++cd "$work"
++
++"$vsim" "$test_dir/packed-bitcast.mlir" -top BitcastArray -o design.ll \
++    --out-header design.h --out-driver generated.cpp
++cat > check.c <<'C'
++#include "design.h"
++#include <stdio.h>
++int main(void) {
++  for (unsigned data = 0; data < 16; ++data) {
++    for (unsigned i = 0; i < 4; ++i) {
++      unsigned expected = (data >> i) & 1;
++      if (BitcastArray(data, i).bit != expected) {
++        fprintf(stderr, "incorrect bit %u of %x\n", i, data);
++        return 1;
++      }
++    }
++  }
++  return 0;
++}
++C
++"$clang" -O2 -Wno-override-module check.c design.ll -o check
++./check
++if "$vsim" "$test_dir/packed-bitcast.mlir" -top EmptyPort -o empty.ll \
++    > stdout.log 2> stderr.log; then
++    echo "VSim accepted a zero-width port" >&2
++    exit 1
++fi
++grep -F 'does not support zero-width ports' stderr.log
++test ! -e empty.ll
++printf 'packed bitcast regression passed\n'
+diff --git a/vsim/test/runtime-driver.mlir b/vsim/test/runtime-driver.mlir
+new file mode 100644
+index 0000000..6c6b89f
+--- /dev/null
++++ b/vsim/test/runtime-driver.mlir
+@@ -0,0 +1,11 @@
++module {
++  hw.module @first_cycle_counter(in %clk : !seq.clock, in %reset : i1, out seen : i8) {
++    %c1_i8 = hw.constant 1 : i8
++    %c7_i8 = hw.constant 7 : i8
++    %c5_i8 = hw.constant 5 : i8
++    %shadow = seq.compreg sym @shadow %count, %clk reset %reset, %c7_i8 : i8
++    %count = seq.compreg sym @count %0, %clk reset %reset, %c5_i8 : i8
++    %0 = comb.add %count, %c1_i8 : i8
++    hw.output %shadow : i8
++  }
++}
+diff --git a/vsim/test/runtime-driver.py b/vsim/test/runtime-driver.py
+new file mode 100644
+index 0000000..cc4e9c7
+--- /dev/null
++++ b/vsim/test/runtime-driver.py
+@@ -0,0 +1,38 @@
++import ctypes
++import json
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++
++
++tool, clang, design = sys.argv[1:]
++with tempfile.TemporaryDirectory() as folder:
++    root = Path(folder)
++    llvm = root / "counter.ll"
++    manifest = root / "runtime.json"
++    library = root / "counter.so"
++    subprocess.run([tool, design, "-top", "first_cycle_counter", "-o", llvm,
++                    "--out-runtime", manifest], check=True)
++    subprocess.run([clang, "-O2", "-shared", "-fPIC", "-Wno-override-module",
++                    llvm, "-o", library], check=True)
++    runtime = json.loads(manifest.read_text())
++    assert runtime["version"] == 1
++    assert runtime["inputs"] == [{"name": "reset", "width": 1, "bytes": 1}]
++    assert runtime["outputs"] == [{"name": "seen", "width": 8, "bytes": 1}]
++    model = ctypes.CDLL(str(library))
++    step, evaluate = (getattr(model, runtime[name]) for name in ("step", "eval"))
++    for function in (step, evaluate):
++        function.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
++        function.restype = None
++    data, sampled = ctypes.c_uint8(), ctypes.c_uint8()
++    old = 0
++    for reset, expected in [(1, 7), (1, 7), (0, 5), (0, 6), (1, 7), (0, 5)]:
++        data.value = reset
++        step(ctypes.byref(data), ctypes.byref(sampled))
++        assert sampled.value == old
++        for _ in range(2):
++            evaluate(ctypes.byref(data), ctypes.byref(sampled))
++            assert sampled.value == expected
++        old = expected
++print("VSIM_RUNTIME_MANIFEST_AND_READONLY_EVAL_PASS")
+diff --git a/vsim/test/scoped-ports.mlir b/vsim/test/scoped-ports.mlir
+new file mode 100644
+index 0000000..232e3fb
+--- /dev/null
++++ b/vsim/test/scoped-ports.mlir
+@@ -0,0 +1,9 @@
++hw.type_scope @types {
++  hw.typedecl @payload : !hw.struct<tag: i3, data: !hw.array<2xi8>>
++}
++
++hw.module @ScopedPorts(
++    in %a : !hw.typealias<@types::@payload, !hw.struct<tag: i3, data: !hw.array<2xi8>>>,
++    out b : !hw.typealias<@types::@payload, !hw.struct<tag: i3, data: !hw.array<2xi8>>>) {
++  hw.output %a : !hw.typealias<@types::@payload, !hw.struct<tag: i3, data: !hw.array<2xi8>>>
++}
+diff --git a/vsim/tools/bridge_nexus_seq.py b/vsim/tools/bridge_nexus_seq.py
+new file mode 100644
+index 0000000..bea18cb
+--- /dev/null
++++ b/vsim/tools/bridge_nexus_seq.py
+@@ -0,0 +1,91 @@
++"""Bridge constant Seq power-on values from Nexus d7d225c to CIRCT 1.74.0."""
++
++import argparse
++import re
++from pathlib import Path
++
++from nexus._mlir.dialects import toir
++from nexus._mlir.ir import Context, Module
++
++
++INITIAL = re.compile(
++    r"(?m)^(?P<indent>[ ]*)(?P<result>%[\w.$-]+) = seq\.initial\(\) \{\n"
++    r" +(?P<constant>%[\w.$-]+) = hw\.constant (?P<value>-?\d+|true|false)"
++    r"(?: : (?P<type>i\d+))?\n"
++    r" +seq\.yield (?P=constant) : (?P<scalar>i\d+)\n"
++    r" +\} : \(\) -> !seq\.immutable<(?P=scalar)>[ ]*$"
++)
++REGISTER = re.compile(
++    r"(?m)^(?P<register>[ ]*%[\w.$-]+ = seq\.compreg(?:\.ce)? [^\n]*? )"
++    r"initial (?P<value>%[\w.$-]+)(?= [:{])"
++)
++
++
++def walk(operation):
++    yield operation
++    for region in operation.regions:
++        for block in region.blocks:
++            for child in block.operations:
++                yield from walk(child.operation)
++
++
++def inspect_initializer(operation):
++    if len(operation.operands) or len(operation.results) != 1 or len(operation.regions) != 1:
++        raise ValueError("only operandless one-result seq.initial is supported")
++    blocks = list(operation.regions[0].blocks)
++    if len(blocks) != 1:
++        raise ValueError("seq.initial must have a single block")
++    body = [item.operation for item in blocks[0].operations]
++    if [item.name for item in body] != ["hw.constant", "seq.yield"]:
++        raise ValueError("seq.initial must contain exactly one hw.constant and a seq.yield")
++    literal, terminator = body
++    constant = literal.results[0]
++    scalar = str(constant.type)
++    if not re.fullmatch(r"i[1-9]\d*", scalar) or terminator.operands[0] != constant:
++        raise ValueError("seq.initial needs a scalar integer constant yielded unchanged")
++    result = operation.results[0]
++    if str(result.type) != f"!seq.immutable<{scalar}>":
++        raise ValueError("the initializer's immutable type does not match the constant")
++    users = list(result.uses)
++    if not users:
++        raise ValueError("unexpected unused seq.initial result")
++    for use in users:
++        register = use.owner.operation
++        if (register.name not in {"seq.compreg", "seq.compreg.ce"}
++                or register.operands[-1] != result or str(register.results[0].type) != scalar):
++            raise ValueError("seq.initial is only bridged for same-width seq.compreg power-on values")
++    return len(users)
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("source", type=Path)
++    parser.add_argument("output", type=Path)
++    args = parser.parse_args()
++    context = Context()
++    toir.register_dialect(context)
++    with context:
++        current = Module.parse(args.source.read_text(), context=context)
++        if not current.operation.verify():
++            raise ValueError("modern CIRCT module did not verify")
++        initializers = [op for op in walk(current.operation) if op.name == "seq.initial"]
++        consumers = sum(inspect_initializer(op) for op in initializers)
++        serialized = current.operation.get_asm()
++
++    def scalar_constant(match):
++        if match["type"] is not None and match["type"] != match["scalar"]:
++            raise ValueError("serialized initializer does not have the yielded type")
++        suffix = f" : {match['scalar']}" if match["type"] is not None else ""
++        return f"{match['indent']}{match['result']} = hw.constant {match['value']}{suffix}"
++
++    converted, initializer_count = INITIAL.subn(scalar_constant, serialized)
++    converted, register_count = REGISTER.subn(r"\g<register>powerOn \g<value>", converted)
++    if (initializer_count != len(initializers) or register_count != consumers
++            or "seq.initial" in converted or "!seq.immutable<" in converted):
++        raise ValueError("unsupported assembly shape for typed seq.initial compatibility")
++    args.output.write_text(converted, newline="\n")
++    print(f"SEQ_BRIDGE_OK initializers={initializer_count} users={register_count}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/vsim/tools/vsim/CMakeLists.txt b/vsim/tools/vsim/CMakeLists.txt
+index 3b8d1f9..292a77e 100644
+--- a/vsim/tools/vsim/CMakeLists.txt
++++ b/vsim/tools/vsim/CMakeLists.txt
+@@ -31,4 +31,6 @@ target_link_libraries(vsim-tool PRIVATE
+     MLIRLLVMToLLVMIRTranslation
+ )
+ 
+-install(TARGETS vsim-tool DESTINATION bin)
+\ No newline at end of file
++install(TARGETS vsim-tool DESTINATION bin)
++configure_file(../bridge_nexus_seq.py ${CMAKE_BINARY_DIR}/bin/bridge_nexus_seq.py COPYONLY)
++install(FILES ../bridge_nexus_seq.py DESTINATION bin)
+diff --git a/vsim/tools/vsim/vsim.cpp b/vsim/tools/vsim/vsim.cpp
+index effacff..0a57692 100644
+--- a/vsim/tools/vsim/vsim.cpp
++++ b/vsim/tools/vsim/vsim.cpp
+@@ -24,6 +24,8 @@
+ #include "mlir/Dialect/LLVMIR/Transforms/LegalizeForExport.h"
+ #include "mlir/Dialect/LLVMIR/Transforms/Passes.h"
+ #include "mlir/IR/AsmState.h"
++#include "mlir/IR/AttrTypeSubElements.h"
++#include "mlir/IR/SymbolTable.h"
+ #include "mlir/Parser/Parser.h"
+ #include "mlir/Pass/PassManager.h"
+ #include "mlir/Support/FileUtilities.h"
+@@ -76,6 +78,10 @@ static cl::opt<std::string>
+     outputDriverFilename("out-driver", cl::desc("output driver file name"),
+                          cl::value_desc("filename"), cl::init(""),
+                          cl::cat(mainCategory));
++static cl::opt<std::string>
++    outputRuntimeFilename("out-runtime", cl::desc("interactive runtime manifest"),
++                          cl::value_desc("filename"), cl::init(""),
++                          cl::cat(mainCategory));
+ 
+ static cl::opt<bool> autoGenerateTestbench(
+     "auto-generate-testbench",
+@@ -107,12 +113,34 @@ static cl::opt<bool>
+ static cl::opt<bool> enableDedup("enable-dedup",
+                                  cl::desc("Enable deduplication optimization"),
+                                  cl::init(false), cl::cat(mainCategory));
++
++static void resolveTypeAliases(ModuleOp module) {
++  AttrTypeReplacer replacer;
++  replacer.addReplacement(
++      [](hw::TypeAliasType alias) -> std::optional<mlir::Type> {
++        return alias.getCanonicalType();
++      });
++  replacer.addReplacement(
++      [&](hw::ModuleType moduleType) -> std::optional<mlir::Type> {
++        auto ports = llvm::to_vector(moduleType.getPorts());
++        for (auto &port : ports)
++          port.type = replacer.replace(port.type);
++        return hw::ModuleType::get(module.getContext(), ports);
++      });
++  replacer.recursivelyReplaceElementsIn(module, /*replaceAttrs=*/true,
++                                       /*replaceLocs=*/false,
++                                       /*replaceTypes=*/true);
++  for (auto scope : llvm::make_early_inc_range(module.getOps<hw::TypeScopeOp>()))
++    if (SymbolTable::symbolKnownUseEmpty(scope, module))
++      scope.erase();
++}
++
+ static LogicalResult
+-processBuffer(MLIRContext &context, TimingScope &ts, llvm::SourceMgr &sourceMgr,
+-              std::unique_ptr<llvm::ToolOutputFile> &output) {
++processBuffer(MLIRContext &context, TimingScope &ts, llvm::SourceMgr &sourceMgr) {
+   auto mod = parseSourceFile<ModuleOp>(sourceMgr, &context);
+   if (!mod)
+     return failure();
++  resolveTypeAliases(*mod);
+   PassManager pm(&context);
+   if (failed(applyPassManagerCLOptions(pm)))
+     return failure();
+@@ -172,6 +200,7 @@ processBuffer(MLIRContext &context, TimingScope &ts, llvm::SourceMgr &sourceMgr,
+   emitDriverOptions.topModuleName = topModulename;
+   emitDriverOptions.headerFile = outputHeaderFilename;
+   emitDriverOptions.driverFile = outputDriverFilename;
++  emitDriverOptions.runtimeFile = outputRuntimeFilename;
+   emitDriverOptions.autogen = autoGenerateTestbench;
+ 
+   pm.addPass(vsim::createEmitDriverPass(emitDriverOptions));
+@@ -200,6 +229,13 @@ processBuffer(MLIRContext &context, TimingScope &ts, llvm::SourceMgr &sourceMgr,
+   auto llvmModule = mlir::translateModuleToLLVMIR(mod.get(), llvmContext);
+   if (!llvmModule)
+     return failure();
++
++  std::string errorMessage;
++  auto output = openOutputFile(outputFilename, &errorMessage);
++  if (!output) {
++    llvm::errs() << errorMessage << "\n";
++    return failure();
++  }
+   auto outputTimer = ts.nest("Print .ll output");
+   llvmModule->print(output->os(), nullptr, false, true);
+   output->keep();
+@@ -218,12 +254,6 @@ static LogicalResult executeVSim(MLIRContext &context) {
+     llvm::errs() << errorMessage << "\n";
+     return failure();
+   }
+-  auto output = openOutputFile(outputFilename, &errorMessage);
+-  if (!output) {
+-    llvm::errs() << errorMessage << "\n";
+-    return failure();
+-  }
+-
+   if (topModulename.empty()) {
+     llvm::errs() << "error: top module name must be specified\n";
+     return failure();
+@@ -247,8 +277,9 @@ static LogicalResult executeVSim(MLIRContext &context) {
+     sourceMgr.AddNewSourceBuffer(std::move(buffer), llvm::SMLoc());
+     SourceMgrDiagnosticVerifierHandler sourceMgrHandler(sourceMgr, &context);
+     context.printOpOnDiagnostic(false);
+-    (void)processBuffer(context, ts, sourceMgr, output);
+-    return sourceMgrHandler.verify();
++    auto result = processBuffer(context, ts, sourceMgr);
++    auto diagnostics = sourceMgrHandler.verify();
++    return failure(failed(result) || failed(diagnostics));
+   };
+   return chunkFn(std::move(input), llvm::outs());
+   // return splitAndProcessBuffer(std::move(input), chunkFn, llvm::outs());
+@@ -272,4 +303,4 @@ int main(int argc, char **argv) {
+   cl::ParseCommandLineOptions(argc, argv, "VSim Compiler");
+   auto result = executeVSim(context);
+   exit(failed(result));
+-}
+\ No newline at end of file
++}

@@ -1,0 +1,13 @@
+--- a/entry.py
++++ b/entry.py
+@@ -142,8 +142,8 @@
+     require(x is not None and x.name=='sv.constantX','MISSING_INVALID_ARM')
+     valid=guard.operands[0]
+     if signed and divisor is None:
+-        require(2<=w<=8,'UNPROVED_SIGNED_WIDTH')
+-        consumption.check_domain(valid,op,w)
++        from .domain import check_domain
++        check_domain(valid,op,w)
+     else:
+         cmp=owner(valid)
+         require(cmp is not None and cmp.name=='comb.icmp' and ir.IntegerAttr(cmp.attributes['predicate']).value==1

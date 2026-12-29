@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "source": "design.py",
+  "entry": "memory_w3",
+  "files": ["design.py", "stimulus.py"],
+  "stimulus_source": "stimulus.py",
+  "stimulus_entry": "frames",
+  "target_cycles": 1162
+}

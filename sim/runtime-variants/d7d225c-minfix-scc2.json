@@ -1,0 +1,17 @@
+{
+  "schema": 2,
+  "base_policy_sha256": "59254f9e1c3cb25b4b7d446cd3fbc3b2b928ddc2fcb31997cabb9045b397721d",
+  "patch_path": "patches/current-nexus/d7d225c-minfix-scc2.patch",
+  "patch_sha256": "d415334d3101c930a901aa26fa0ee35e9decb2532ec13b7a7395c39c0ab189b3",
+  "build_receipt_path": "runtime-variants/scc2-build.json",
+  "build_receipt_sha256": "fe7c5fe393ba31d2e0ad13d7f411f6fb20172a6e29bcbc717d14ccd84017bf18",
+  "source_paths": [
+    "mlir/lib/Transforms/TOIR/VerifySafety.cpp",
+    "nexus/analysis/combinational.py",
+    "nexus/analysis/safety.py",
+    "nexus/backend/importer.py",
+    "nexus/frontend/normalize.py",
+    "nexus/ir/types.py"
+  ],
+  "server_overlay_root": "/home/duanyan/nexus-gpu-variants/d7d225c-minfix-scc2/overlay"
+}

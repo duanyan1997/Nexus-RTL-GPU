@@ -1,0 +1,4 @@
+42f31f57df7368ec43aa13e6712619398199a067579111e89c76a59b90a51ba8  ../../../direct_gpu/p2/candidate.py
+6ffbe4df3544169dd3d7827e0662b6fa02d561120036f4cb0a821955f9c5bc1f  ../../../direct_gpu/p2/consumption.py
+03338d83dc0d6031a3460ab1c69b3d158d5e65e3f13cda9387d91fc12e582f25  ../../../direct_gpu/p2/invalid_bundle.py
+c04344de9436fa36451500e750dfd54cac7a795098294943269400a509b6a176  ../../../direct_gpu/p2/signed_unit.py

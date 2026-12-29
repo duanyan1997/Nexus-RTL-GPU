@@ -1,0 +1,4 @@
+# Runtime files and patch inputs are byte-pinned, including on Windows.
+* -text
+*.md text eol=lf
+*.py linguist-language=Python

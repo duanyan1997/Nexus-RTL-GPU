@@ -1,0 +1,48 @@
+--- a/src/bin/cut_map_interactive.rs
++++ b/src/bin/cut_map_interactive.rs
+@@ -59,6 +59,10 @@
+     /// By default is 0, meaning no degradation is allowed.
+     #[clap(long, default_value_t=0)]
+     max_stage_degrad: usize,
++    /// Keep valid initial partitions and skip optional global merging.
++    /// Experimental: trades preparation time against GPU mapping quality.
++    #[clap(long)]
++    no_merge: bool,
+ }
+ 
+ fn main() {
+@@ -86,6 +90,7 @@
+         });
+ 
+         let mut parts_indices_good = Vec::new();
++        let mut parts_good = Vec::<Partition>::new();
+         // always made sure that staged output pins are at fronts.
+         let mut unrealized_endpoints = (0..staged.num_endpoint_groups()).collect::<Vec<_>>();
+         let mut division = 600;
+@@ -108,7 +113,11 @@
+             let mut new_unrealized_endpoints = Vec::new();
+             for (idx, part_opt) in parts_indices.into_iter().zip(parts_try.into_iter()) {
+                 match part_opt {
+-                    Some(_part) => {
++                    Some(part) => {
++                        // Match process_partitions, which discards empty groups.
++                        if args.no_merge && !idx.is_empty() {
++                            parts_good.push(part);
++                        }
+                         parts_indices_good.push(idx);
+                     }
+                     None => {
+@@ -125,6 +134,13 @@
+             unrealized_endpoints = new_unrealized_endpoints;
+         }
+ 
++        if args.no_merge {
++            clilog::info!("interactive partition completed: {} in total. merging skipped.",
++                          parts_good.len());
++            parts_good.sort_by_key(|p| usize::MAX - p.stages.len());
++            return parts_good;
++        }
++
+         clilog::info!("interactive partition completed: {} in total. merging started.",
+                       parts_indices_good.len());
+ 

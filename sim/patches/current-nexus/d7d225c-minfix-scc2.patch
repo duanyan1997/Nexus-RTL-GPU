@@ -1,0 +1,289 @@
+--- a/mlir/lib/Transforms/TOIR/VerifySafety.cpp
++++ b/mlir/lib/Transforms/TOIR/VerifySafety.cpp
+@@ -379,6 +379,12 @@ static bool isLiveStream(Value value, DenseMap<Value, LiveValueKind> &memo,
+ }
+ 
+ static bool isConstantValue(Value value) {
++  // Maybe lowering uses this pure zero-operand value for invalid payloads.
++  // It is independent of owned state even though it has no foldable attribute.
++  if (Operation *definition = value.getDefiningOp())
++    if (definition->getName().getStringRef() == "sv.constantX" &&
++        definition->getNumOperands() == 0)
++      return true;
+   Attribute attribute;
+   return matchPattern(value, m_Constant(&attribute));
+ }
+--- a/nexus/backend/importer.py
++++ b/nexus/backend/importer.py
+@@ -852,18 +852,44 @@ class FunctionImporter:
+             )
+             raw_value_type = self.semantic_value_type(expression.value.semantic_type)
+             with InsertionPoint(state.block):
++                # Hardware shifts need a data-width index; array_get needs
++                # ceil(log2(length)) bits. The frontend has already guarded
++                # any out-of-range index with zero before this projection.
++                target_width = (
++                    max(1, (raw_value_type.length - 1).bit_length())
++                    if isinstance(raw_value_type, VecType)
++                    else IntegerType(value.value.type).width
++                )
++                target_type = IntegerType.get_signless(target_width, context=self.context)
++                physical_index = index.value
++                index_width = IntegerType(index.value.type).width
++                if index_width < target_width:
++                    padding_type = IntegerType.get_signless(
++                        target_width - index_width, context=self.context
++                    )
++                    padding = hw.ConstantOp(self.integer_attr(padding_type, 0), loc=loc)
++                    physical_index = Operation.create(
++                        "comb.concat", results=[target_type],
++                        operands=[padding.result, physical_index], loc=loc,
++                    ).result
++                elif index_width > target_width:
++                    physical_index = Operation.create(
++                        "comb.extract", results=[target_type],
++                        operands=[physical_index],
++                        attributes={"lowBit": self.i32_attr(0)}, loc=loc,
++                    ).result
+                 if isinstance(raw_value_type, VecType):
+                     op = Operation.create(
+                         "hw.array_get",
+                         results=[result_type],
+-                        operands=[value.value, index.value],
++                        operands=[value.value, physical_index],
+                         loc=loc,
+                     )
+                 else:
+                     shifted = Operation.create(
+                         "comb.shru",
+                         results=[value.value.type],
+-                        operands=[value.value, index.value],
++                        operands=[value.value, physical_index],
+                         loc=loc,
+                     )
+                     op = Operation.create(
+--- a/nexus/frontend/normalize.py
++++ b/nexus/frontend/normalize.py
+@@ -3802,7 +3802,10 @@ class ModuleNormalizer:
+                 lhs = rhs
+             return True
+         if isinstance(node, ast.Call):
+-            callee = self.resolve_callee(node.func, env)
++            try:
++                callee = self.resolve_callee(node.func, env)
++            except UnsupportedSyntaxError as error:
++                raise ConstEvalError("call target is not compile-time") from error
+             if callee is primitive_ops.len or callee is builtins.len:
+                 value = self.eval_frontend_static(node.args[0], env)
+                 if isinstance(value, (StaticList, BuildListValue, TupleExpr)):
+--- a/nexus/ir/types.py
++++ b/nexus/ir/types.py
+@@ -594,7 +594,7 @@ class IntegerTypeFamily:
+         if width <= 0:
+             raise ValueError("integer HDL type width must be positive")
+         return HDLType(
+-            name="sint" if self.signed else "uint", width=width, signed=self.signed
++            name="sint" if self.signed else "uint", width=int(width), signed=self.signed
+         )
+ 
+ 
+--- a/nexus/analysis/safety.py
++++ b/nexus/analysis/safety.py
+@@ -250,45 +250,17 @@
+                 continue
+             reachable.add(point)
+             pending.extend((edge.target for edge in self.cfg.node(point).successors))
+-        index = 0
+-        indices = {}
+-        lowlinks = {}
+-        stack = []
+-        on_stack = set()
+-
+-        def visit(point):
+-            nonlocal index
+-            indices[point] = lowlinks[point] = index
+-            index += 1
+-            stack.append(point)
+-            on_stack.add(point)
++        def successors(point):
++            if point in self.clock_points:
++                return ()
++            return tuple(
++                edge.target
++                for edge in self.cfg.node(point).successors
++                if edge.target in reachable and edge.kind != "waited"
++            )
++
++        def finish(point, component):
+             clocked = point in self.clock_points
+-            successors = (
+-                ()
+-                if clocked
+-                else tuple(
+-                    (
+-                        edge.target
+-                        for edge in self.cfg.node(point).successors
+-                        if edge.target in reachable and edge.kind != "waited"
+-                    )
+-                )
+-            )
+-            for target in successors:
+-                if target not in indices:
+-                    visit(target)
+-                    lowlinks[point] = min(lowlinks[point], lowlinks[target])
+-                elif target in on_stack:
+-                    lowlinks[point] = min(lowlinks[point], indices[target])
+-            if lowlinks[point] != indices[point]:
+-                return
+-            component = []
+-            while True:
+-                member = stack.pop()
+-                on_stack.remove(member)
+-                component.append(member)
+-                if member == point:
+-                    break
+             cyclic = len(component) > 1 or (
+                 not clocked
+                 and any(
+@@ -349,9 +321,47 @@
+                     ),
+                 )
+ 
+-        for point in sorted(reachable):
+-            if point not in indices:
+-                visit(point)
++        index = 0
++        indices = {}
++        lowlinks = {}
++        stack = []
++        on_stack = set()
++
++        def discover(point):
++            nonlocal index
++            indices[point] = lowlinks[point] = index
++            index += 1
++            stack.append(point)
++            on_stack.add(point)
++            return iter(successors(point))
++
++        for root in sorted(reachable):
++            if root in indices:
++                continue
++            frames = [(root, discover(root))]
++            while frames:
++                point, edges = frames[-1]
++                try:
++                    target = next(edges)
++                except StopIteration:
++                    frames.pop()
++                    if lowlinks[point] == indices[point]:
++                        component = []
++                        while True:
++                            member = stack.pop()
++                            on_stack.remove(member)
++                            component.append(member)
++                            if member == point:
++                                break
++                        finish(point, component)
++                    if frames:
++                        parent = frames[-1][0]
++                        lowlinks[parent] = min(lowlinks[parent], lowlinks[point])
++                    continue
++                if target not in indices:
++                    frames.append((target, discover(target)))
++                elif target in on_stack:
++                    lowlinks[point] = min(lowlinks[point], indices[target])
+ 
+     def verify_event_reuse_in_instant(self):
+         """An Event endpoint can participate in at most one transaction/instant."""
+--- a/nexus/analysis/combinational.py
++++ b/nexus/analysis/combinational.py
+@@ -606,40 +606,57 @@
+         return (env, control)
+ 
+     def cyclic_component(self):
++        # Iterative Tarjan SCC (explicit work stack) so deep flat combinational
++        # chains do not hit Python's recursion limit. Same semantics as the
++        # recursive reference: report cyclic components only (len>1 or self-loop),
++        # return the component with the smallest member node.
++        n = len(self.nodes)
+         index = 0
+-        indices = [-1] * len(self.nodes)
+-        lowlinks = [-1] * len(self.nodes)
++        indices = [-1] * n
++        lowlinks = [-1] * n
++        on_stack = [False] * n
+         stack = []
+-        on_stack = [False] * len(self.nodes)
+         components = []
+-
+-        def visit(node):
+-            nonlocal index
+-            indices[node] = lowlinks[node] = index
+-            index += 1
+-            stack.append(node)
+-            on_stack[node] = True
+-            for successor in self.adjacency[node]:
+-                if indices[successor] < 0:
+-                    visit(successor)
+-                    lowlinks[node] = min(lowlinks[node], lowlinks[successor])
+-                elif on_stack[successor]:
+-                    lowlinks[node] = min(lowlinks[node], indices[successor])
+-            if lowlinks[node] != indices[node]:
+-                return
+-            component = []
+-            while True:
+-                member = stack.pop()
+-                on_stack[member] = False
+-                component.append(member)
+-                if member == node:
+-                    break
+-            if len(component) > 1 or component[0] in self.adjacency[component[0]]:
+-                components.append(tuple(component))
+-
+-        for node in range(len(self.nodes)):
+-            if indices[node] < 0:
+-                visit(node)
++        for root in range(n):
++            if indices[root] >= 0:
++                continue
++            work = [(root, 0)]
++            while work:
++                node, pi = work[-1]
++                if pi == 0:
++                    indices[node] = lowlinks[node] = index
++                    index += 1
++                    stack.append(node)
++                    on_stack[node] = True
++                recurse = False
++                successors = self.adjacency[node]
++                i = pi
++                while i < len(successors):
++                    successor = successors[i]
++                    i += 1
++                    if indices[successor] < 0:
++                        work[-1] = (node, i)
++                        work.append((successor, 0))
++                        recurse = True
++                        break
++                    elif on_stack[successor]:
++                        lowlinks[node] = min(lowlinks[node], indices[successor])
++                if recurse:
++                    continue
++                work.pop()
++                if work:
++                    parent = work[-1][0]
++                    lowlinks[parent] = min(lowlinks[parent], lowlinks[node])
++                if lowlinks[node] == indices[node]:
++                    component = []
++                    while True:
++                        member = stack.pop()
++                        on_stack[member] = False
++                        component.append(member)
++                        if member == node:
++                            break
++                    if len(component) > 1 or component[0] in self.adjacency[component[0]]:
++                        components.append(tuple(component))
+         return min(components, key=lambda item: min(item)) if components else None
+ 
+     def cycle_witness(self, component):
