@@ -26,7 +26,9 @@ def helpers(p):
 def tools():
     raw=(HERE.parents[2]/'direct_gpu/compiler.json').read_bytes()
     check(sha(raw)=='84ecf34408191c3945055acc992c17e118e003108c7cc9879974a7ac2ecc41de','compiler lock')
+    from build import LLVM
     spec=json.loads(raw)
     for key in ('llc','opt'):
+        spec[key][0]=str(LLVM/key)
         check(sha(Path(spec[key][0]).read_bytes())==spec['tools'][key],key)
     return spec

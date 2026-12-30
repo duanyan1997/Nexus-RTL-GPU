@@ -12,12 +12,14 @@ __pycache__/
 *.tar.gz
 *.log
 *.vcd
+/k8.csv
 *.vvp
 *.o
 *.so
 *.ptx
 *.cubin
 *.ll
+!tests/k8/design.ll
 runs/
 output/
 tmp/

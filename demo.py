@@ -52,6 +52,8 @@ def verify(work):
     stage = root / "stage"
     ready = json.loads((root / "ready.json").read_bytes())
     check(ready["sources"] == flow8.sources(), "Sources changed after preparation")
+    check(digest(root / "cpu/c000/cpu/design.ll") == digest(ROOT / "tests/k8/design.ll"),
+          "K8 LLVM differs from the portable example")
     check(digest(stage / "lowering.json") == ready["lowering"], "Stage manifest changed")
     payload = flow8.bundle([root / "cpu"], stage, False)
     seen = set()
@@ -74,7 +76,7 @@ def verify(work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
-    action.add_argument("--prepare", action="store_true", help="Build both designs using the provisioned WSL toolchain")
+    action.add_argument("--prepare", action="store_true", help="Build both designs using the provisioned Linux toolchain")
     action.add_argument("--check-work", metavar="WSL_PATH", help="Recheck an existing demo work directory")
     args = parser.parse_args()
     if not __debug__ or sys.version_info < (3, 12):
@@ -82,8 +84,8 @@ def main():
     preflight()
     if not (args.prepare or args.check_work):
         return
-    if sys.platform != "win32":
-        parser.error("The build driver requires Windows with WSL Ubuntu")
+    if sys.platform not in ("win32", "linux"):
+        parser.error("The build driver requires Linux or Windows with WSL Ubuntu")
     if args.prepare:
         work = "/var/tmp/nexus-demo-" + uuid.uuid4().hex
         print("WORK", work, flush=True)

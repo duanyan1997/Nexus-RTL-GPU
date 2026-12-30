@@ -4,6 +4,7 @@ from pathlib import Path,PurePosixPath
 from verify4 import HERE,G,T,load,h,payload,review,archive
 
 def linux(s):
+    if sys.platform=='linux':return str(Path(s).resolve())
     if s.startswith('/'):
         return str(PurePosixPath(s))
     p=Path(s).resolve()
@@ -15,6 +16,7 @@ def linux(s):
 def windows(s):
     p=PurePosixPath(s)
     if not p.is_absolute() or '..' in p.parts:raise ValueError('expected absolute Linux path')
+    if sys.platform=='linux':return Path(s)
     if len(p.parts)>2 and p.parts[1]=='mnt' and len(p.parts[2])==1:
         return Path(p.parts[2]+':/',*p.parts[3:])
     return Path(r'\\wsl.localhost\Ubuntu',*p.parts[1:])
@@ -27,9 +29,15 @@ def command(args):
     cp=subprocess.run(args)
     if cp.returncode:raise SystemExit(cp.returncode)
 
+def destination(run):
+    host=(os.environ.get('NEXUS_CAMPUS_HOST','nexus-campus') if run.startswith('nexus-p2-')
+          else os.environ.get('NEXUS_H100_HOST','h100'))
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*',host):
+        raise ValueError('expected SSH config alias')
+    return host
+
 def client(action,run,path):
-    from verify4 import S
-    cmd=[S/(action+'.ps1'),run,path] if run.startswith('nexus-p2-') else [T/'h100.ps1',action,run,path]
+    cmd=[T/'h100.ps1',action,run,path,destination(run)]
     cp=subprocess.run(['pwsh','-NoProfile','-File',*cmd],
         stdout=subprocess.PIPE,stderr=subprocess.STDOUT,encoding='utf8',errors='replace')
     print(cp.stdout.strip(),flush=True)
@@ -52,7 +60,7 @@ def main():
     stage=root/'stage'
     if a.stimulus or a.prepared:
         root.mkdir(exist_ok=False)
-        py=['wsl.exe','-d','Ubuntu','-e','python3','-B']
+        py=[sys.executable,'-B'] if sys.platform=='linux' else ['wsl.exe','-d','Ubuntu','-e','python3','-B']
         app=linux(str(HERE))
         if a.stimulus:
             paths=[base+'/cpu']
@@ -83,13 +91,14 @@ def main():
             assert original.keys()==data.keys() and {k for k in data if data[k]!=original[k]}=={'inputs.sha256','job.sh'}
             bundle=alternate
         # Only the original invocation can create the intent. Resume never calls sbatch.
-        write(root/'intent.json',dict(run=a.run,bundle=h(bundle),original=state['bundle']))
+        write(root/'intent.json',dict(run=a.run,host=destination(a.run),bundle=h(bundle),original=state['bundle']))
         cp=client('submit',a.run,bundle)
         if cp.returncode:raise SystemExit('submission state unknown, only --resume is safe')
         match=re.search(r'(?m)^(?:P2_SUBMITTED )?(\d+)\s*$',cp.stdout)
         if not match:raise SystemExit('no job number, inspect original run')
         write(root/'job.json',dict(job=match[1]))
     intent=load(root/'intent.json')
+    if not a.verify and intent['host']!=destination(intent['run']):raise ValueError('SSH alias changed')
     assert intent['original']==state['bundle']
     if not a.verify:
         for i in range(60):

@@ -1,9 +1,9 @@
-"""Windows P8. Prepare validated RTL, then use Slurm only for explicit new runs."""
+"""Linux or Windows/WSL P8. Prepare validated RTL, then use Slurm only for explicit new runs."""
 import argparse,re,sys,time,json
 from pathlib import Path
 from stage8 import HERE,D,h,load,package,bundle,archive
 from verify8 import review
-from flow import linux,windows,write,command,client
+from flow import linux,windows,write,command,client,destination
 from verify4 import T,S,G
 
 def sources():
@@ -45,7 +45,7 @@ def main():
     if a.stimulus or a.prepared:
         root.mkdir(exist_ok=False)
         identity=sources()
-        py=['wsl.exe','-d','Ubuntu','-e','python3','-B']
+        py=[sys.executable,'-B'] if sys.platform=='linux' else ['wsl.exe','-d','Ubuntu','-e','python3','-B']
         if a.stimulus:
             paths=[base+'/cpu']
             command(py+[linux(str(D/'p4/prepare.py')),'--out',paths[0],'--stimulus',*map(linux,a.stimulus)])
@@ -62,13 +62,14 @@ def main():
     if a.run:
         package_path=root/'inputs.tar.gz'
         package(package_path,bundle(roots,stage,a.run.startswith('nexus-p2-')))
-        write(root/'intent.json',dict(run=a.run,bundle=h(package_path),ready=ready))
+        write(root/'intent.json',dict(run=a.run,host=destination(a.run),bundle=h(package_path),ready=ready))
         cp=client('submit',a.run,package_path)
         if cp.returncode:raise SystemExit('submission unknown, inspect the same run')
         match=re.search(r'(?m)^(?:P2_SUBMITTED )?(\d+)\s*$',cp.stdout)
         if not match:raise SystemExit('missing job receipt, inspect the same run')
         write(root/'job.json',dict(job=match[1]))
     intent=load(root/'intent.json')
+    if not a.verify and intent['host']!=destination(intent['run']):raise ValueError('SSH alias changed')
     assert ready==intent['ready'] and intent['bundle']==h(root/'inputs.tar.gz')
     if not a.verify:
         for _ in range(60):

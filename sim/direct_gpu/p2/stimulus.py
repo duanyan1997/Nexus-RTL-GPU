@@ -55,7 +55,7 @@ def host(stimulus,work):
     import build as b
     request,files=load_stimulus(stimulus)
     pin=json.loads((G/'runner/iverilog-tool.json').read_bytes())
-    tools=verify_package(Path('/root/gpu-sim-tools/iverilog-v13-wide-div/deployment-package'),pin)
+    tools=verify_package(b.PACKAGE,pin)
     if b.digest(b.BIN/'vsim-tool')!='fe0a422b6d44bcf5d8253b8566849748338924181665bdc2f046a05d4b94a444':
         raise RuntimeError('candidate drift')
     if b.digest(b.BIN/'bridge_nexus_seq.py')!='b14500fd5c854bebebc7684f840e94b001df8bfa64710017c85f0982c4d2940c':
@@ -69,7 +69,7 @@ def host(stimulus,work):
         dst.parent.mkdir(parents=True,exist_ok=True)
         with dst.open('xb') as stream:
             stream.write(f.read_bytes())
-    roots=[(G,'/study'),(Path(b.LOCK['wsl_root']),'/workspace'),(tools,pin['container_prefix']),
+    roots=[(G,'/study'),(b.SOURCE,'/workspace'),(tools,pin['container_prefix']),
            (b.PIN,'/pin'),(b.BIN,'/vsim')]
     args=['docker','run','--rm','--network=none','--user','0','--ulimit','core=0']
     for path,mount in roots:

@@ -28,7 +28,7 @@ def check_cpu(root):
     assert meta['inputs']=={f.relative_to(root/'user').as_posix():h(f) for f in (root/'user').rglob('*') if f.is_file()}
     for k,digest in identity['overlay'].items():
         assert h(root/'p2'/k)==digest
-    assert sha(json.dumps(identity['overlay'],sort_keys=True,indent=2).encode())=='2a07f1e7421ee05ef8f4d86e7d2265020779e05d85600e641c43d7741667e9cb'
+    assert sha(json.dumps(identity['overlay'],sort_keys=True,indent=2).encode())=='a707ea4739941771f573d2cc9088fa6cfc6206b6f55df8cb375b7bc0c4f3d41a'
     report=load(root/'result.json')
     if report['status']!='CPU_MATCH':
         raise ValueError('rejected source '+str(report.get('error')))
@@ -62,7 +62,10 @@ def cases(roots):
 
 H100='daba837a68265cae38c832d13399b61dab811891de9b8914defddef143b849f2'
 CAMPUS='6f6a701573ac9f5c2409708b3b700cb9b2a0f11b13c20468153c13b597b2d6d3'
-PY_CAMPUS='/home/duanyan/edatools-eda/bin/python3'
+import os, re
+PY_CAMPUS=os.environ.get('NEXUS_CAMPUS_PYTHON', '/opt/edatools-eda/bin/python3')
+if not re.fullmatch(r'/[a-zA-Z0-9_./-]+',PY_CAMPUS):
+    raise ValueError('NEXUS_CAMPUS_PYTHON must be an absolute server path')
 def campus_job(raw):
     text=raw.decode()
     for k,v in [('/usr/bin/python3',PY_CAMPUS),('cuda-13.0','cuda-13.4'),(H100,CAMPUS),('== 90','== 120'),('sm_90','sm_120')]:

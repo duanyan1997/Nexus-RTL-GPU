@@ -2,3 +2,4 @@
 * -text
 *.md text eol=lf
 *.py linguist-language=Python
+sim/runner/server_workflow.py whitespace=cr-at-eol

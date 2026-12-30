@@ -1,5 +1,5 @@
 """One-command current Nexus鈫抯erverGPU runner (stdlib; no local CUDA/Nexus)."""
-import argparse
+import argparse, os, re
 import hashlib
 import importlib.util
 import json
@@ -22,9 +22,11 @@ from feature_models import PORTS
 from case_contract import CLAIM, load_manifest, load_stimulus
 from transport_retry import TransportFailure,recover
 from runtime_policy import resolve_runtime,check_runtime_identity,check_frozen_runtime,check_payload_runtime
-HOST='nexus-campus'
-PYTHON='/home/duanyan/edatools-eda/bin/python3'
-BASE='/home/duanyan/gem-research-20261114/current-runs'
+HOST=os.environ.get('NEXUS_CAMPUS_HOST','nexus-campus')
+if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*',HOST):
+    raise ValueError('use a simple SSH config alias')
+PYTHON='"$HOME/edatools-eda/bin/python3"'
+BASE='gem-research-20261114/current-runs'
 # Server entrypoints, their imports, and tool locks. Client-only helpers and
 # standalone experiments have separate execution paths.
 SERVER_FILES = (
@@ -102,7 +104,9 @@ def build_payload(out, state):
 def parse_args():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--resume',help='resume an existing local run ID; never creates a new server job')
-    parser.add_argument('--bind-address',help='SSH source IPv4; defaults to current WLAN address')
+    parser.add_argument('--reference',type=Path,help='local checkout at the locked Nexus commit')
+    parser.add_argument('--pack-only',action='store_true',help='check local payload and exit before opening SSH')
+    parser.add_argument('--bind-address',help='SSH source IPv4; optional, uses SSH routing by default')
     parser.add_argument('--direct-campus-wlan',action='store_true',
                         help='bind Windows campus SSH/SCP sockets to WLAN even when TUN owns the default route')
     parser.add_argument('--runtime-variant',choices=['d7d225c-minfix-scc2'],help='explicit pinned current-base compiler patch; default is canonical base')
@@ -116,7 +120,7 @@ def parse_args():
     if a.network_retry_seconds<0:raise ValueError('network retry seconds must be nonnegative')
     if a.resume and (not a.resume.replace('-','').replace('_','').isalnum() or len(a.resume)>80):
         raise ValueError('invalid run ID')
-    if a.resume and (a.case or a.stimulus or a.prepare_only):raise ValueError('resume uses the frozen source, inputs and execution mode')
+    if a.resume and (a.reference or a.pack_only or a.case or a.stimulus or a.prepare_only):raise ValueError('resume uses the frozen source, inputs and execution mode')
     return a
 
 
@@ -130,19 +134,22 @@ def open_run(args):
     out = ROOT/'.cache/gpu-runs'/run_id
     if args.resume:
         state = json.loads((out/'state.json').read_text(encoding='utf-8'))
+        if state.get('host')!=HOST or state.get('pack_only'):
+            raise ValueError('resume requires the original live SSH destination')
         if args.profile and args.profile != state.get('profile', 'state_stream'):
             raise ValueError('cannot change a resumed run profile')
         if args.runtime_variant and args.runtime_variant != state.get('runtime_variant', 'base'):
             raise ValueError('cannot change a resumed runtime variant')
     else:
-        out.mkdir(parents=True,exist_ok=False)
+        if not args.reference:raise ValueError('set --reference to the pinned Nexus checkout')
         policy=json.loads((ROOT/'nexus-runtime.json').read_text())
-        reference=Path(policy['windows_reference'])
+        reference=args.reference.resolve()
         head=subprocess.check_output(['git','-C',str(reference),'rev-parse','HEAD'],text=True).strip()
         if head!=policy['source_head'] or any(sha(reference/n)!=h for n,h in policy['source_sha256'].items()):
             raise ValueError('Workspace Nexus changed; synchronize current runtime before running, no old-version fallback')
         profile = 'stimulus' if args.stimulus else 'user' if custom else args.profile or 'state_stream'
-        state = dict(run_id=run_id, remote=BASE+'/'+run_id, phase='CREATED', source_head=head, profile=profile)
+        out.mkdir(parents=True,exist_ok=False)
+        state = dict(run_id=run_id, host=HOST, pack_only=args.pack_only, remote=BASE+'/'+run_id, phase='CREATED', source_head=head, profile=profile)
         if args.prepare_only:
             state['prepare_only'] = True
         if args.stimulus:
@@ -181,15 +188,15 @@ def open_run(args):
 
 def open_transport(args):
     ip = args.bind_address
-    if not ip:
+    if not ip and args.direct_campus_wlan:
         ip=subprocess.check_output(['powershell','-NoProfile','-Command',
             "Get-NetIPAddress -InterfaceAlias WLAN -AddressFamily IPv4 | Select-Object -First 1 -ExpandProperty IPAddress"],text=True).strip()
     import ipaddress
-    ipaddress.IPv4Address(ip)
+    if ip:ipaddress.IPv4Address(ip)
     opts = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12',
             '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3']
-    ssh_link = ['-b', ip]
-    scp_link = ['-o', 'BindAddress='+ip]
+    ssh_link = ['-b', ip] if ip else []
+    scp_link = ['-o', 'BindAddress='+ip] if ip else []
     if args.direct_campus_wlan:
         from campus_wlan import proxy_option
         ssh_link = scp_link = ['-o', proxy_option(ip)]
@@ -236,11 +243,11 @@ def upload_payload(out, state, ssh, scp):
     save(out/'state.json', state)
     # Unique directory; interrupted upload cannot overwrite another run.
     init="from pathlib import Path; p=Path("+repr(remote)+"); p.mkdir(parents=True,exist_ok=True); marker=p/'RUN-ID'; expected="+repr(run_id)+"; assert (marker.read_text()==expected) if marker.exists() else not any(p.iterdir()); marker.write_text(expected)"
-    ssh(q(PYTHON)+' -c '+q(init))
+    ssh(PYTHON+' -c '+q(init))
     scp(str(archive),HOST+':'+remote+'/payload.tgz')
     expected=sha(archive)
     code="from pathlib import Path;import hashlib,tarfile; p=Path('payload.tgz'); expected="+repr(expected)+"; assert hashlib.sha256(p.read_bytes()).hexdigest()==expected; marker=Path('payload.accepted'); assert not marker.exists() or marker.read_text()==expected; tarfile.open(p).extractall('.',filter='data') if not marker.exists() else None; marker.write_text(expected)"
-    ssh('cd '+q(remote)+' && '+q(PYTHON)+' -c '+q(code))
+    ssh('cd '+q(remote)+' && '+PYTHON+' -c '+q(code))
     state.update(phase='UPLOADED', payload_sha256=expected)
     save(out/'state.json', state)
 
@@ -249,7 +256,7 @@ def wait_for_workflow(out, state, ssh):
     remote = state['remote']
     run_id = out.name
     q = shlex.quote
-    command = q(PYTHON)+' '+q(remote+'/server_control.py')
+    command = PYTHON+' '+q(remote+'/server_control.py')
     data = json.loads(ssh(command+' start'))
     last_phase = None
     last_print = 0
@@ -319,6 +326,11 @@ def verify_evidence(out, state, data, scp):
 def main():
     args = parse_args()
     out, state = open_run(args)
+    if args.pack_only:
+        archive = build_payload(out, state)
+        check_payload_runtime(archive, state['runtime_policy_sha256'])
+        print('GEM_PAYLOAD_OK',state['source_head'],state['runtime_policy_sha256'],archive)
+        return
     ssh, scp = open_transport(args)
     run_id = out.name
     print('RUN '+run_id+'; source='+state['source_head']+'; runtime='+state.get('runtime_variant','base'),flush=True)

@@ -65,13 +65,17 @@ def prepare(run_command=run):
 
     status('VERIFY_AND_EMIT_CURRENT')
     policy=verify_bundle_policy(W)
+    # The frozen policy retains historical host paths. Only relocate host-side mounts.
+    mounts=dict(policy)
+    if 'compiler_variant' in policy:
+        mounts['server_overlay_root']=str(HOME/'nexus-gpu-variants'/policy['compiler_variant']['name']/'overlay')
     image=policy['server_image']
     info=json.loads(subprocess.check_output(['podman','image','inspect',image],text=True))
     atomic(W/'image.json',info)
     run(['podman','run','--rm','--user','0:0','-e','HOME=/tmp','-e','PYTHONDONTWRITEBYTECODE=1',
          '-e','PYTHONPATH=/workspace:/workspace/mlir/build/tools',
          '-e','LD_LIBRARY_PATH=/workspace/mlir/build/lib:/workspace/mlir/build/tools/nexus/_mlir/_mlir_libs:/opt/nexus-toolchain/lib',
-         '-v',policy['server_root']+':/workspace:ro',*overlay_mounts(policy),'-v',str(W)+':/study','-w','/workspace',image,
+         '-v',str(HOME/'nexus-upstream-d7d225c')+':/workspace:ro',*overlay_mounts(mounts),'-v',str(W)+':/study','-w','/workspace',image,
          policy['server_python'],'/study/emit_current.py'],'emit.log')
     case=json.loads((W/'case.json').read_text());outputs=case['outputs']
     source_equivalence=json.loads((W/'request.json').read_text())['profile']=='stimulus'

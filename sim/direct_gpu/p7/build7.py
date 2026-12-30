@@ -23,6 +23,11 @@ def qualify(p,root):
         return C.CDLL(str(root/(name+'.so')))
     original=compile_cpu('original',p.ll+'\n'+helpers(p))
     split=compile_cpu('split',p.module(True))
+    compare_modules(p, original, split, meta)
+    (root/'cpu.json').write_text(json.dumps(meta,indent=2)+'\n')
+    return compiler,meta
+
+def compare_modules(p, original, split, meta):
     step=getattr(original,'vsim_ciface_'+p.case['top'])
     evaluate=getattr(original,'vsim_ciface_'+p.case['top']+'_vsim_eval')
     for f in (step,evaluate,original.restore,original.snapshot,split.run):f.restype=None
@@ -71,8 +76,6 @@ def qualify(p,root):
             fail_test(compare,raw[:-1]+bytes([raw[-1]^1]),ref)
         meta['tests'][name]=dict(count=count,outputs=sha(dst.raw),state=sha(history.raw),input=sha(packed),seed=sha(initial))
         print('CPU_STATE_OUTPUT_MATCH',name,count,len(p.types),flush=True)
-    (root/'cpu.json').write_text(json.dumps(meta,indent=2)+'\n')
-    return compiler,meta
 
 def build(root,p):
     compiler,meta=qualify(p,root)

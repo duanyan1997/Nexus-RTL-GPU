@@ -11,7 +11,7 @@ import sys
 from threading import Thread
 
 
-CAMPUS_ADDRESS = 'nexus-campus'
+CAMPUS_ADDRESS = os.environ.get('NEXUS_CAMPUS_HOST','nexus-campus')
 
 
 def proxy_option(address):
